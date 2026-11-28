@@ -198,8 +198,10 @@ class ResearchItem(BaseModel):
     @field_validator("entity_type", mode="before")
     @classmethod
     def _normalize_entity_type(cls, value: object) -> str:
+        from app.guardrails import format_entity_type_label
+
         cleaned = " ".join(str(value or "").strip().split())
-        return cleaned[:80] if cleaned else "Company"
+        return format_entity_type_label(cleaned) if cleaned else "Entity"
 
     @field_validator("evidence_quote", mode="before")
     @classmethod
@@ -266,12 +268,17 @@ def compute_row_confidence(
     evidence_quote: str,
     source_text: str,
     cap_low: bool = False,
+    expects_numeric_metric: bool = False,
+    period_mismatch: bool = False,
 ) -> Literal["High", "Medium", "Low"]:
     """
     Deterministically assign row confidence:
-      - High: direct figure or verified verbatim quote on a specific non-homepage, non-archive URL.
-      - Medium: supported from a specific fetched page, but missing exact figures/quote.
-      - Low: missing/invalid/root URL, domain-level fallback, rejected qualitative/distant metric, or unverified.
+      - High: Specific non-homepage URL + grounded numeric metric matching query intent + evidence quote
+              (no period mismatch, no cap_low). For non-numeric briefs, deep URL + verified quote.
+      - Medium: Specific non-homepage URL + grounded qualitative info or period mismatch caveat
+                (or grounded metric without verbatim quote).
+      - Low: Domain-level fallback / homepage / missing URL, or missing requested numeric metric,
+             or cap_low=True.
     """
     from app.guardrails import (
         evidence_quote_supported,
@@ -283,16 +290,71 @@ def compute_row_confidence(
         return "Low"
 
     is_deep = source_status == "verified_deep_url" and not is_root_or_archive_url(source_url)
+    if not is_deep:
+        return "Low"
+
     has_metric = has_concrete_metric(pricing_or_metrics)
     quote_ok = bool(evidence_quote and (not source_text or evidence_quote_supported(evidence_quote, source_text)))
 
-    if is_deep and (has_metric or quote_ok):
+    if expects_numeric_metric:
+        if not has_metric:
+            return "Low"
+        if period_mismatch:
+            return "Medium"
+        if quote_ok or not source_text:
+            return "High"
+        return "Medium"
+
+    if period_mismatch:
+        return "Medium"
+    if has_metric and (quote_ok or not source_text):
         return "High"
-    if is_deep:
-        return "Medium"
-    if has_metric and quote_ok:
-        return "Medium"
-    return "Low"
+    if quote_ok:
+        return "High"
+    return "Medium"
+
+
+def rank_and_trim_rows(
+    rows: list[dict[str, str]],
+    target_n: int | None,
+    *,
+    requested_metric_type: str = "general",
+    requested_period: str | None = None,
+) -> list[dict[str, str]]:
+    """
+    Sort candidate rows by quality and trim strictly to `rows[:target_n]` (never padding):
+      1. Confidence: High (3) > Medium (2) > Low (1)
+      2. Has a grounded numeric metric matching `requested_metric_type`
+      3. Matches requested time period (exact > mismatch with caveat > unstated)
+    """
+    from app.guardrails import compare_time_periods, has_concrete_metric, is_retail_box_price
+
+    if not rows:
+        return []
+
+    conf_rank = {"high": 3, "medium": 2, "low": 1}
+    period_rank = {"exact": 2, "mismatch": 1, "unstated": 0}
+
+    def _score(indexed: tuple[int, dict[str, str]]) -> tuple[int, int, int, int]:
+        orig_idx, r = indexed
+        c_score = conf_rank.get(str(r.get("Confidence") or "Low").strip().lower(), 1)
+        metrics_val = str(r.get("Pricing / Metrics") or "")
+        url_val = str(r.get("Source URL") or "")
+        metric_ok = has_concrete_metric(metrics_val)
+        if metric_ok and requested_metric_type == "sales_or_market_share":
+            if is_retail_box_price(metrics_val, source_url=url_val):
+                metric_ok = False
+        p_status, _ = compare_time_periods(
+            f"{metrics_val} {r.get('Notes', '')}",
+            requested_period,
+        )
+        p_score = period_rank.get(p_status, 0)
+        return (c_score, 1 if metric_ok else 0, p_score, -orig_idx)
+
+    ranked = [r for _, r in sorted(enumerate(rows), key=_score, reverse=True)]
+    if target_n is not None and target_n > 0:
+        return ranked[:target_n]
+    return ranked
 
 
 def map_extracted_report_to_research_report(
@@ -350,28 +412,42 @@ def _normalize_entity_level_key(label: str) -> str:
     low = " ".join((label or "").strip().lower().split())
     aliases = {
         "companies": "company",
-        "vendor": "company",
-        "vendors": "company",
-        "provider": "company",
-        "providers": "company",
-        "agency": "company",
-        "agencies": "company",
+        "vendor": "vendor",
+        "vendors": "vendor",
+        "provider": "vendor",
+        "providers": "vendor",
+        "agency": "agency",
+        "agencies": "agency",
         "startup": "company",
         "startups": "company",
         "manufacturer": "company",
         "manufacturers": "company",
         "brands": "brand",
-        "drug brand": "brand",
+        "drug brand": "drug_product",
+        "drug": "drug_product",
+        "drugs": "drug_product",
+        "medicine": "drug_product",
+        "medication": "drug_product",
+        "drug / product": "drug_product",
+        "drug_product": "drug_product",
+        "saas / tool": "saas_tool",
+        "saas_tool": "saas_tool",
+        "saas": "saas_tool",
+        "software": "saas_tool",
+        "platform": "saas_tool",
+        "platforms": "saas_tool",
+        "tool": "saas_tool",
+        "tools": "saas_tool",
         "product": "product",
         "products": "product",
-        "platform": "product",
-        "platforms": "product",
-        "tool": "product",
-        "tools": "product",
         "tier": "product",
-        "therapeutic categories": "therapeutic category",
-        "category": "therapeutic category",
-        "categories": "therapeutic category",
+        "therapeutic categories": "therapeutic_category",
+        "therapeutic category": "therapeutic_category",
+        "therapeutic_category": "therapeutic_category",
+        "category": "therapeutic_category",
+        "categories": "therapeutic_category",
+        "market total": "market_total",
+        "market_total": "market_total",
         "segment": "market segment",
         "segments": "market segment",
     }
@@ -409,6 +485,8 @@ def verify_and_flag_report(
     source_id_map: dict[int, str] | None = None,
     source_text_map: dict[int, str] | None = None,
     requested_entity_type: str | None = None,
+    requested_metric_type: str | None = None,
+    requested_period: str | None = None,
 ) -> tuple[ResearchReport, list[FlaggedRow], int]:
     """
     Deterministic post-extraction validator & post-processor:
@@ -416,35 +494,43 @@ def verify_and_flag_report(
          in Python. Missing, invalid, or root/archive URLs set `source_url = None`, `confidence = "Low"`,
          and NEVER show a fake domain-fallback link.
       2. Entity consistency: filters out rows where `matches_requested_entity == False` OR deterministic
-         off-type checks trigger (e.g., distributors or total-market rows in a 'drug_product' table).
-         Surfaces dropped macro-market facts in `executive_summary` instead of table rows.
+         off-type checks trigger (e.g., distributors, company directories, or total-market rows in a
+         'drug_product' table). Surfaces dropped macro-market facts in `executive_summary`.
       3. Grounding & anti-snippet-bleed proximity check: verifies entity appearance AND checks that
-         every extracted metric number appears within ~300 chars of the entity in the SINGLE assigned
-         source's text. Rejects distant/bleed numbers -> 'Not found in retrieved sources' & Low confidence.
-      4. Numeric metrics & time period enforcement: rejects qualitative filler when numeric metrics
-         are requested; appends '(period not stated in source)' when a numeric figure lacks a period.
-      5. Notes sanitization: strips generic consultant/outreach advice (English & Arabic), retaining
+         extracted metric numbers appear within ~300 chars of the entity in the SINGLE assigned source.
+      4. Numeric metrics, retail box-price rejection on sales queries, & time-period mismatch caveats.
+      5. Notes sanitization: strips generic consultant/marketing advice (English & Arabic), retaining
          only Source Period & Caveats (or '—').
-      6. Multilingual deduplication & negative exclusions.
+      6. Deterministic High/Medium/Low confidence scoring and accurate display `entity_type`.
     Returns (cleaned_report, flagged_rows, unverified_dropped_count).
     """
     from app.guardrails import (
         canonical_entity_key,
+        classify_requested_metric_type,
+        compare_time_periods,
         enforce_numeric_metrics_and_period,
         entity_grounded_in_text,
         evidence_quote_supported,
         extract_best_evidence_snippet,
+        extract_requested_time_period,
+        format_entity_type_label,
         is_homepage_or_root_url,
         is_off_type_entity,
+        is_retail_box_price,
         is_root_or_archive_url,
         is_sparse_metric,
         matches_excluded_entity,
+        query_expects_numeric_metrics,
         sanitize_source_notes,
         verify_numbers_near_entity,
     )
 
     if not report.items:
         return report, [], 0
+
+    metric_type = requested_metric_type or (classify_requested_metric_type(prompt) if prompt else "general")
+    req_period = requested_period if requested_period is not None else (extract_requested_time_period(prompt) if prompt else None)
+    expects_numeric = bool(prompt and query_expects_numeric_metrics(prompt))
 
     domain_fallback: dict[str, str] = {}
     domain_text_map: dict[str, list[str]] = {}
@@ -462,18 +548,21 @@ def verify_and_flag_report(
     unverified_dropped = 0
     excl_list = exclusions or []
 
-    # Determine target entity level
-    target_entity_level = (requested_entity_type or report.entity_level or "").strip()
-    if not target_entity_level:
+    # Determine target entity level (formatted cleanly, never forced to 'Company' if specific type exists)
+    raw_target_level = (requested_entity_type or report.entity_level or "").strip()
+    if not raw_target_level:
         counts: dict[str, tuple[int, str]] = {}
         for it in report.items:
-            raw_et = (it.entity_type or "Company").strip()
+            raw_et = (it.entity_type or "").strip()
+            if not raw_et or raw_et == "Entity":
+                continue
             k = _normalize_entity_level_key(raw_et)
             prev_c, prev_lbl = counts.get(k, (0, raw_et))
             counts[k] = (prev_c + 1, prev_lbl)
         if counts:
-            target_entity_level = max(counts.values(), key=lambda pair: pair[0])[1]
-    target_level_key = _normalize_entity_level_key(target_entity_level)
+            raw_target_level = max(counts.values(), key=lambda pair: pair[0])[1]
+    target_entity_level = format_entity_type_label(raw_target_level) if raw_target_level else ""
+    target_level_key = _normalize_entity_level_key(raw_target_level) if raw_target_level else ""
 
     use_strict_source_id = source_id_map is not None
 
@@ -483,11 +572,17 @@ def verify_and_flag_report(
             unverified_dropped += 1
             continue
 
+        item_url_preview = (
+            (source_id_map or {}).get(item.source_id, "")
+            if (use_strict_source_id and item.source_id is not None)
+            else (str(item.source_url) if item.source_url else "")
+        )
+
         # 2. Entity-type consistency enforcement in Python
         if not item.matches_requested_entity:
             unverified_dropped += 1
-            is_off, kind = is_off_type_entity(
-                item.name, item.category, item.entity_type, requested_entity_type or ""
+            _, kind = is_off_type_entity(
+                item.name, item.category, item.entity_type, requested_entity_type or "", source_url=item_url_preview
             )
             if kind == "macro_market_total" and item.pricing_or_metrics and not is_sparse_metric(item.pricing_or_metrics):
                 dropped_macro_facts.append(f"{item.name}: {item.pricing_or_metrics}")
@@ -495,7 +590,7 @@ def verify_and_flag_report(
 
         if requested_entity_type:
             is_off, kind = is_off_type_entity(
-                item.name, item.category, item.entity_type, requested_entity_type
+                item.name, item.category, item.entity_type, requested_entity_type, source_url=item_url_preview
             )
             if is_off:
                 unverified_dropped += 1
@@ -516,7 +611,6 @@ def verify_and_flag_report(
                 mapped_text = url_content_map.get(normalize_url(mapped_url), "")
 
             if not mapped_url or not is_safe_http_url(mapped_url) or is_root_or_archive_url(mapped_url):
-                # Missing, invalid, or root/archive URL -> NO fake domain fallback!
                 cited_corpus = mapped_text
                 if cited_corpus and not entity_grounded_in_text(item.name, cited_corpus):
                     unverified_dropped += 1
@@ -568,7 +662,6 @@ def verify_and_flag_report(
                         chosen_item = item.model_copy(update={"source_url": resolved_url})
                 else:
                     if use_strict_source_id:
-                        # Strict mode never fabricates a domain-fallback link
                         chosen_item = item.model_copy(update={"source_url": None})
                         source_status = "unverified_or_root"
                         cap_low = True
@@ -590,9 +683,18 @@ def verify_and_flag_report(
                             continue
 
         if chosen_item is not None:
-            # 3. Deterministic qualitative-filler rejection & time-period enforcement
+            resolved_url_str = str(chosen_item.source_url) if chosen_item.source_url else ""
+            # 3. Deterministic qualitative-filler rejection, retail box-price filter, & time-period enforcement
             processed_metrics = chosen_item.pricing_or_metrics
-            if prompt:
+            extra_caveat = ""
+            if metric_type == "sales_or_market_share" and is_retail_box_price(
+                processed_metrics, source_url=resolved_url_str, source_text=cited_corpus
+            ):
+                processed_metrics = "Not found in retrieved sources"
+                cap_low = True
+                extra_caveat = "Retail unit price excluded (requested sales/market share)"
+                reasons.append(extra_caveat)
+            elif prompt:
                 processed_metrics, qual_rejected, metric_reasons = enforce_numeric_metrics_and_period(
                     processed_metrics,
                     prompt=prompt,
@@ -618,7 +720,16 @@ def verify_and_flag_report(
                         f"Rejected metric number(s) ({', '.join(bad_nums[:3])}) not found within 300 chars of entity in assigned source"
                     )
 
-            # 5. Deduplication (multilingual canonical entity key)
+            # 5. Period mismatch caveat detection (e.g., September 2026 vs requested April 2026)
+            period_status, period_caveat = compare_time_periods(
+                f"{chosen_item.time_period} {processed_metrics}",
+                req_period,
+            )
+            period_mismatch = period_status == "mismatch"
+            if period_mismatch and period_caveat:
+                reasons.append(period_caveat)
+
+            # 6. Deduplication (multilingual canonical entity key)
             canon_key = canonical_entity_key(chosen_item.name)
             existing_pricings = seen_entities.get(canon_key, [])
             if existing_pricings:
@@ -629,7 +740,7 @@ def verify_and_flag_report(
                     continue
             seen_entities.setdefault(canon_key, []).append(processed_metrics)
 
-            # 6. Verify evidence_quote against the SINGLE assigned source text
+            # 7. Verify evidence_quote against the SINGLE assigned source text
             verified_quote = (chosen_item.evidence_quote or "").strip()
             if cited_corpus:
                 if verified_quote and not evidence_quote_supported(verified_quote, cited_corpus):
@@ -637,33 +748,45 @@ def verify_and_flag_report(
                 if not verified_quote:
                     verified_quote = extract_best_evidence_snippet(chosen_item.name, cited_corpus)
 
-            # 7. Sanitize Notes -> Source Period & Caveats ONLY (zero generic advice)
+            # 8. Sanitize Notes -> Source Period & Caveats ONLY (zero generic advice)
+            combined_caveat = " | ".join(c for c in (period_caveat, extra_caveat) if c)
             sanitized_notes = sanitize_source_notes(
                 chosen_item.notes,
-                time_period=chosen_item.time_period,
+                time_period="" if period_caveat else chosen_item.time_period,
+                scope_caveat=combined_caveat,
             )
 
-            # 8. Consistent entity_type
-            row_entity_type = (chosen_item.entity_type or target_entity_level or "Company").strip()
-            if target_level_key and _normalize_entity_level_key(row_entity_type) != target_level_key:
-                reasons.append(f"Entity level differs from primary run level ({target_entity_level})")
-            elif target_entity_level:
+            # 9. Accurate display entity_type (never hardcoded to 'Company')
+            raw_row_et = (chosen_item.entity_type or "").strip()
+            if target_level_key and (
+                not raw_row_et
+                or raw_row_et == "Entity"
+                or _normalize_entity_level_key(raw_row_et) == target_level_key
+            ):
                 row_entity_type = target_entity_level
+            elif raw_row_et and raw_row_et != "Entity":
+                row_entity_type = format_entity_type_label(raw_row_et)
+                if target_level_key and _normalize_entity_level_key(raw_row_et) != target_level_key:
+                    reasons.append(f"Entity level differs from primary run level ({target_entity_level})")
+            else:
+                row_entity_type = target_entity_level or "Entity"
 
             row_confidence = compute_row_confidence(
-                source_url=str(chosen_item.source_url) if chosen_item.source_url else None,
+                source_url=resolved_url_str or None,
                 source_status=source_status,
                 pricing_or_metrics=processed_metrics,
                 evidence_quote=verified_quote,
                 source_text=cited_corpus,
                 cap_low=cap_low,
+                expects_numeric_metric=expects_numeric,
+                period_mismatch=period_mismatch,
             )
 
             pm_lower = processed_metrics.strip().lower()
             if pm_lower in ("not publicly listed", "n/a", "unknown", "tbd", "none"):
                 reasons.append("Pricing or metrics not publicly listed")
             elif is_sparse_metric(processed_metrics):
-                if not any("not found" in r.lower() or "rejected" in r.lower() for r in reasons):
+                if not any("not found" in r.lower() or "rejected" in r.lower() or "excluded" in r.lower() for r in reasons):
                     reasons.append("Metrics not found in retrieved sources")
             if source_status == "homepage_url":
                 reasons.append("Homepage URL only — verify deep source page")
@@ -813,6 +936,7 @@ class CoachResponse(BaseModel):
 class DeepResearchStartRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=1000)
     target_rows: int | None = Field(default=100, ge=0, le=5000)
+    target_rows_manual: bool = False
     session_id: str | None = None
 
 

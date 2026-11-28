@@ -42,18 +42,22 @@ from app.exporter import make_safe_filename
 from app.guardrails import (
     build_bilingual_arabic_queries,
     classify_requested_entity_type,
+    classify_requested_metric_type,
     classify_research_intent,
     contains_arabic,
     detect_paywalled_query,
     entity_grounded_in_text,
     extract_negative_exclusions,
     extract_query_terms,
+    extract_requested_time_period,
     filter_deep_article_urls,
     filter_relevant_search_hits,
+    format_entity_type_label,
     format_exc,
     is_homepage_or_root_url,
     is_root_or_archive_url,
     is_safe_http_url,
+    parse_requested_row_count,
     redact_secrets,
     wrap_sandbox,
 )
@@ -65,6 +69,7 @@ from app.schemas import (
     RunAudit,
     map_extracted_report_to_research_report,
     normalize_url,
+    rank_and_trim_rows,
     report_to_rows,
     verify_and_flag_report,
 )
@@ -184,8 +189,8 @@ _RESULT_CACHE: dict[str, tuple[float, ResearchOutcome]] = {}
 
 def normalize_prompt_cache_key(prompt: str, preset_id: str | None = None) -> str:
     if preset_id:
-        return f"preset:{preset_id.strip().lower()}"
-    return "custom:" + " ".join((prompt or "").strip().lower().split())
+        return f"v3:preset:{preset_id.strip().lower()}"
+    return "v3:custom:" + " ".join((prompt or "").strip().lower().split())
 
 
 def get_cached_research(cache_key: str) -> ResearchOutcome | None:
@@ -849,6 +854,9 @@ def run_research(
 
     # Stage 2: Strict Pydantic Structured Output (`source_id: int` mapping, zero raw URLs)
     requested_entity_type = classify_requested_entity_type(prompt)
+    requested_metric_type = classify_requested_metric_type(prompt)
+    requested_period = extract_requested_time_period(prompt)
+    requested_n = parse_requested_row_count(prompt)
     raw_verified_urls = [u for u in verified_url_map.values() if is_safe_http_url(u)]
     deep_verified_urls = [u for u in raw_verified_urls if not is_root_or_archive_url(u)]
     candidate_source_urls = deep_verified_urls if deep_verified_urls else raw_verified_urls
@@ -996,6 +1004,8 @@ def run_research(
         source_id_map=active_source_id_map,
         source_text_map=active_source_text_map,
         requested_entity_type=requested_entity_type,
+        requested_metric_type=requested_metric_type,
+        requested_period=requested_period,
     )
     if data_limitation_notice and not cleaned_report.data_limitation_notice:
         cleaned_report = cleaned_report.model_copy(
@@ -1003,6 +1013,14 @@ def run_research(
         )
     cleaned_report = _redact_report(cleaned_report)
     rows = report_to_rows(cleaned_report)
+    if requested_n is not None and len(rows) > requested_n:
+        rows = rank_and_trim_rows(
+            rows,
+            requested_n,
+            requested_metric_type=requested_metric_type,
+            requested_period=requested_period,
+        )
+        flagged_rows = [f for f in flagged_rows if f.row_index < len(rows)]
     filename = make_safe_filename(cleaned_report.title, ext="xlsx")
     final_model_used = format_model_display(research_model_used or structuring_model_used)
     duration_sec = round(time.perf_counter() - t_run_start, 2)
@@ -1025,7 +1043,7 @@ def run_research(
         filename=filename,
         duration_sec=duration_sec,
         cached=False,
-        entity_level=cleaned_report.entity_level or None,
+        entity_level=cleaned_report.entity_level or format_entity_type_label(requested_entity_type),
         data_limitation_notice=cleaned_report.data_limitation_notice,
         run_audit=run_audit,
     )

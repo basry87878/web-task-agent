@@ -50,6 +50,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
     sortByConfidence: false,
     deepMode: false,
     deepTargetRows: 100,
+    deepTargetManuallySet: false,
     deepJobId: null,
     deepPollTimer: null,
     deepActiveProviders: [],
@@ -258,15 +259,15 @@ const API_BASE = "https://web-task-agent.onrender.com";
   }
 
   function renderConfidenceBadge(rawConf) {
-    const c = String(rawConf || "Medium").trim();
+    const c = String(rawConf || "Low").trim();
     const norm = c.toLowerCase();
-    const cls = norm === "high" ? "conf-high" : norm === "low" ? "conf-low" : "conf-medium";
-    const label = norm === "high" ? "High" : norm === "low" ? "Low" : "Medium";
+    const cls = norm === "high" ? "conf-high" : norm === "medium" ? "conf-medium" : "conf-low";
+    const label = norm === "high" ? "High" : norm === "medium" ? "Medium" : "Low";
     return `<span class="conf-badge ${cls}">${label}</span>`;
   }
 
   function renderEntityTypeBadge(rawType) {
-    const label = String(rawType || "Company").trim();
+    const label = String(rawType || "Entity").trim();
     return `<span class="entity-type-badge">${escapeHtml(label)}</span>`;
   }
 
@@ -482,7 +483,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
                   return `<td${cls}>${renderConfidenceBadge(val)}</td>`;
                 }
                 if (col === "Entity Type") {
-                  return `<td${cls}>${renderEntityTypeBadge(val || report.entity_level || "Company")}</td>`;
+                  return `<td${cls}>${renderEntityTypeBadge(val || report.entity_level || "Entity")}</td>`;
                 }
                 if (col === "Evidence Quote") {
                   return `<td${cls}>${renderEvidenceQuoteCell(val)}</td>`;
@@ -900,6 +901,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
         body: JSON.stringify({
           prompt: cleaned,
           target_rows: targetPayload,
+          target_rows_manual: state.deepTargetManuallySet,
           session_id: sessionId,
         }),
       });
@@ -910,10 +912,16 @@ const API_BASE = "https://web-task-agent.onrender.com";
 
       state.deepJobId = data.job_id;
       state.deepActiveProviders = data.active_providers || [];
+      const resolvedTarget =
+        typeof data.target_rows === "number" && data.target_rows > 0
+          ? data.target_rows
+          : targetPayload > 0
+          ? targetPayload
+          : null;
       statusBanner.classList.add("hidden");
 
       fireGA4Event("deep_research_started", {
-        target_rows: targetPayload,
+        target_rows: resolvedTarget || 0,
       });
 
       renderDeepPanel({
@@ -923,7 +931,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
         queries_completed: 0,
         urls_discovered: 0,
         rows_collected: 0,
-        target_rows: targetPayload > 0 ? targetPayload : null,
+        target_rows: resolvedTarget,
         providers_used: [],
         providers_exhausted: [],
         preview_rows: [],
@@ -1021,6 +1029,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
     deepTargetPills.querySelectorAll(".target-pill").forEach((pill) => {
       pill.addEventListener("click", () => {
         state.deepTargetRows = Number(pill.getAttribute("data-target") || "100");
+        state.deepTargetManuallySet = true;
         deepTargetPills.querySelectorAll(".target-pill").forEach((p) => {
           const active = p === pill;
           p.classList.toggle("active", active);

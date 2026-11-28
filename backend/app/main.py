@@ -541,7 +541,11 @@ async def api_start_deep_research(
     request: Request,
 ) -> DeepResearchStartResponse:
     try:
-        job = start_deep_research_job(body.prompt, target_rows=body.target_rows)
+        job = start_deep_research_job(
+            body.prompt,
+            target_rows=body.target_rows,
+            target_rows_manual=body.target_rows_manual,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
     except RuntimeError as exc:

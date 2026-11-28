@@ -197,21 +197,26 @@ def _safe_eval_arithmetic(text: str) -> str | None:
 
 
 def is_gibberish_query(text: str) -> bool:
-    """Detect keyboard-mash / non-word gibberish without false-positiving compact valid queries."""
+    """Detect keyboard-mash / non-word gibberish without false-positiving Arabic, German, or compact valid queries."""
     cleaned = " ".join((text or "").strip().split())
     if not cleaned:
         return True
-    alpha_chars = re.findall(r"[a-zA-Z]", cleaned)
+    # Count Unicode alphabetic characters (supports Arabic, German umlauts, Latin, etc.)
+    alpha_chars = [ch for ch in cleaned if ch.isalpha()]
     if len(alpha_chars) < 3:
         return True
     # Excessive repeated single character (e.g., "aaaaaaaaaa")
     if re.search(r"(.)\1{5,}", cleaned.lower()):
         return True
-    words = re.findall(r"[a-zA-Z]{2,}", cleaned.lower())
+    # Arabic or non-Latin scripts don't use English vowel heuristics; require at least 1 real word (>=2 letters)
+    if _ARABIC_CHAR_RE.search(cleaned):
+        ar_words = re.findall(r"[\u0600-\u06FF]{2,}", cleaned)
+        return len(ar_words) == 0
+    words = re.findall(r"[a-zA-Z\u00C0-\u024F]{2,}", cleaned.lower())
     if not words:
         return True
-    vowels = set("aeiouy")
-    # Every token has length >= 6 and zero vowels (or > 75% consonant-only long strings)
+    vowels = set("aeiouyäöüáéíóúàèìòù")
+    # Every token has length >= 5 and zero vowels
     long_vowelless = sum(1 for w in words if len(w) >= 5 and not (set(w) & vowels))
     if long_vowelless == len(words):
         return True
@@ -575,6 +580,7 @@ _TIME_PERIOD_RE = re.compile(
 _GENERIC_ADVICE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:opportunity\s+to\s+(?:boost|grow|expand|increase|capture|target|improve)|"
+        r"(?:strong\s+|great\s+|promising\s+)?(?:marketing|sales|commercial|growth)\s+opportunity|"
         r"boost\s+(?:marketing\s+)?campaigns?|monitor\s+supply\s+chain|track\s+inventory|"
         r"focus\s+on\s+(?:expanding|marketing|digital|outreach|retention)|"
         r"consider\s+(?:expanding|partnering|targeting|evaluating|adopting)|"
@@ -585,10 +591,12 @@ _GENERIC_ADVICE_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:فرص[هة]\s+(?:لتعزيز|للتوسع|لزيادة|لزياده|للنمو)|"
-        r"التركيز\s+عل[ىي]|متابع[هة]\s+(?:المخزون|السوق|سلاسل)|"
-        r"تعزيز\s+(?:الحملات|التسويق|المبيعات)|مراقب[هة]\s+(?:سلاسل|المخزون)|"
-        r"ي[ُ]?نصح\s+ب|استهداف\s+(?:العملاء|الشركات|السوق)|زيادة\s+الحملات)",
+        r"(?:فرص[هة]\s+(?:تسويقي[هة]|بيعي[هة]|تجاري[هة]|استثماري[هة]|قوي[هة]|كبير[هة]|لتعزيز|للتوسع|لزيادة|لزياده|للنمو|للدخول|للشراك[هة])|"
+        r"التركيز\s+عل[ىي]|متابع[هة]\s+(?:المخزون|السوق|سلاسل|الطلب|المنافس)|"
+        r"تعزيز\s+(?:الحملات|التسويق|المبيعات|التواجد|الحضور)|مراقب[هة]\s+(?:سلاسل|المخزون|الاسعار|الأسعار)|"
+        r"ي[ُ]?نصح\s+ب|يوص[ىي]\s+ب|يجب\s+(?:التركيز|متابع[هة]|تعزيز|استهداف)|"
+        r"استهداف\s+(?:العملاء|الشركات|السوق|الصيدليات|الاطباء|الأطباء)|زيادة\s+الحملات|"
+        r"ينافس\s+بقو[هة]|خيار\s+(?:ممتاز|جيد|مثالي))",
         re.IGNORECASE,
     ),
 )
@@ -596,18 +604,302 @@ _GENERIC_ADVICE_PATTERNS: tuple[re.Pattern[str], ...] = (
 _MACRO_MARKET_NAME_RE = re.compile(
     r"(?:\b(?:total\s+(?:[\w\s]{0,25})?market|overall\s+market|entire\s+market|market\s+total|"
     r"industry\s+total|total\s+(?:pharma|drug|medicine|retail)\s+(?:sales|market|value)|"
-    r"national\s+market\s+summary|market\s+overview|financial\s+summary|growth\s+drivers)\b|"
-    r"(?:اجمالي\s+سوق|إجمالي\s+سوق|حجم\s+سوق\s+الدواء|السوق\s+الكلي|ملخص\s+السوق))",
+    r"national\s+market\s+summary|market\s+overview|financial\s+summary|growth\s+drivers|"
+    r"pharmaceutical\s+market\s+in\s+egypt|egypt(?:ian)?\s+pharma(?:ceutical)?\s+market)\b|"
+    r"(?:اجمالي\s+سوق|إجمالي\s+سوق|حجم\s+سوق\s+الدواء|السوق\s+الكلي|ملخص\s+السوق|سوق\s+الدواء\s+المصري))",
     re.IGNORECASE,
 )
 
 _DISTRIBUTOR_OR_COMPANY_RE = re.compile(
     r"(?:\b(?:distributor|distribution|wholesaler|wholesale|pharmacy\s+chain|logistics\s+company|"
-    r"pharma\s+distributor|ibnsina|ibn\s*sina|united\s+company\s+of\s+pharmacists|ucp|multipharma|"
-    r"pharmaoverseas|pharma\s+overseas|holding\s+company|group\s+plc|inc\.|ltd\.|corp\.|gmbh)\b|"
-    r"(?:موزع|شرك[هة]\s+توزيع|توزيع\s+(?:الادويه|الأدوية|الدواء)|ابن\s*سينا|المتحد[هة]\s+للصيادل[هة]|فارما\s+اوفرسيز))",
+    r"pharma\s+distributor|regulator|regulatory\s+authority|drug\s+authority|ministry\s+of\s+health|"
+    r"ibnsina|ibn\s*sina|united\s+company\s+of\s+pharmacists|ucp|multipharma|"
+    r"pharmaoverseas|pharma\s+overseas|holding\s+company|group\s+plc|inc\.|ltd\.|corp\.|gmbh|"
+    r"eva\s+pharma|glaxosmithkline|gsk|sanofi|novartis|pfizer|eipico|pharco|amoun\s+pharma|"
+    r"hikma|astrazeneca|roche|merck|abbvie|boehringer|sandoz|julphar|spimaco|minapharm|sedico|rameda)\b|"
+    r"(?:موزع|شرك[هة]\s+(?:توزيع|ادويه|أدوية|دواء)|توزيع\s+(?:الادويه|الأدوية|الدواء)|"
+    r"هيئ[هة]\s+الدواء|وزار[هة]\s+الصح[هة]|ابن\s*سينا|المتحد[هة]\s+للصيادل[هة]|"
+    r"فارما\s+اوفرسيز|ايفا\s+فارما|إيفا\s+فارما|ايبيكو|فاركو|امون\s+للادويه|راميدا|سيديكو|مينا\s+فارم))",
     re.IGNORECASE,
 )
+
+_COMPANY_DIRECTORY_DOMAINS = (
+    "zoominfo.com",
+    "crunchbase.com",
+    "dnb.com",
+    "apollo.io",
+    "rocketreach.co",
+    "signalhire.com",
+    "pitchbook.com",
+    "owler.com",
+    "glassdoor.com",
+    "linkedin.com/company",
+    "bloomberg.com/profile",
+    "edaegypt.gov.eg",
+)
+
+_RETAIL_PRICE_LIST_DOMAINS = (
+    "dwaprice.com",
+    "chefaa.com",
+    "vezeeta.com",
+    "elezabypharmacy.com",
+    "el-ezaby.com",
+    "dawaya.com",
+    "al-dawaa.com",
+    "nahdionline.com",
+    "pricena.com",
+    "amazon.",
+    "noon.com",
+    "jumia.",
+    "sydlia.",
+    "3elagi.com",
+    "yodawy.com",
+)
+
+_SALES_SCALE_MARKERS_RE = re.compile(
+    r"(?:(?<=\d)\s*(?:bn|mn|b|m|k)\b|"
+    r"\b(?:billion|million|thousand|bn|mn|percent|share|growth|yoy|units?|packs?\s+sold|"
+    r"boxes?\s+sold|sales|revenue|turnover|volume|rank)\b|%|#\d+|"
+    r"(?:مليار|مليون|الف|ألف|بالمئه|بالمئة|حصه|حصة|نمو|مبيعات|عبو[هة]\s+مباع|وحد[هة]\s+مباع|المركز))",
+    re.IGNORECASE,
+)
+
+_RETAIL_UNIT_PRICE_RE = re.compile(
+    r"(?:(?:\b(?:price|retail|box|pack|strip|tablet|cap(?:sule)?|syrup|vial|tube)\b|سعر|العبو[هة]|الشريط|قرص|ج\.م|جنيه|egp|le\b|sar|ر\.س))",
+    re.IGNORECASE,
+)
+
+_REQUESTED_COUNT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # English: "top 10", "best 15", "largest 5", "list of 10", "compare 6"
+    re.compile(
+        r"\b(?:top|best|largest|biggest|leading|most[\s-]*sold|best[\s-]*selling|compare|shortlist|find|list(?:\s+of)?)\s+(\d{1,3})\b",
+        re.IGNORECASE,
+    ),
+    # Arabic (after normalizing Arabic-Indic digits): "اكثر 10", "افضل 10", "اكبر 10", "اهم 10", "اشهر 10", "قائمه 10"
+    re.compile(
+        r"(?:اكثر|افضل|اكبر|اهم|اشهر|اعلي|قائمه(?:\s+ب)?|مقارنه(?:\s+بين)?|ابرز)\s+(\d{1,3})\b",
+        re.IGNORECASE,
+    ),
+    # Count before entity noun: "10 drugs", "10 ادويه", "5 companies", "6 startups"
+    re.compile(
+        r"\b(\d{1,3})\s+(?:drugs?|medicines?|medications?|brands?|companies|vendors?|providers?|platforms?|tools?|agencies|startups?|categories|products?|ادويه|دواء|شركات|شركه|علامات|منتجات|فئات)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_MONTH_NAME_MAP: dict[str, tuple[int, str]] = {
+    "january": (1, "January"), "jan": (1, "January"), "يناير": (1, "January"),
+    "february": (2, "February"), "feb": (2, "February"), "فبراير": (2, "February"),
+    "march": (3, "March"), "mar": (3, "March"), "مارس": (3, "March"),
+    "april": (4, "April"), "apr": (4, "April"), "ابريل": (4, "April"),
+    "may": (5, "May"), "مايو": (5, "May"),
+    "june": (6, "June"), "jun": (6, "June"), "يونيو": (6, "June"),
+    "july": (7, "July"), "jul": (7, "July"), "يوليو": (7, "July"),
+    "august": (8, "August"), "aug": (8, "August"), "اغسطس": (8, "August"),
+    "september": (9, "September"), "sep": (9, "September"), "sept": (9, "September"), "سبتمبر": (9, "September"),
+    "october": (10, "October"), "oct": (10, "October"), "اكتوبر": (10, "October"),
+    "november": (11, "November"), "nov": (11, "November"), "نوفمبر": (11, "November"),
+    "december": (12, "December"), "dec": (12, "December"), "ديسمبر": (12, "December"),
+}
+
+_ENTITY_DISPLAY_MAP: dict[str, str] = {
+    "drug_product": "Drug / Product",
+    "drug": "Drug / Product",
+    "medicine": "Drug / Product",
+    "medication": "Drug / Product",
+    "pharmaceutical product": "Drug / Product",
+    "therapeutic_category": "Therapeutic Category",
+    "therapeutic category": "Therapeutic Category",
+    "category": "Therapeutic Category",
+    "company": "Company",
+    "manufacturer": "Manufacturer",
+    "distributor": "Distributor",
+    "saas_tool": "SaaS / Tool",
+    "saas": "SaaS / Tool",
+    "software": "SaaS / Tool",
+    "platform": "SaaS / Tool",
+    "tool": "SaaS / Tool",
+    "vendor": "Vendor",
+    "provider": "Vendor",
+    "agency": "Agency",
+    "brand": "Brand",
+    "product": "Product",
+    "market_total": "Market Total",
+    "market total": "Market Total",
+}
+
+
+def format_entity_type_label(raw_type: str) -> str:
+    """Convert internal snake_case or raw entity type into a clean display label (never silently forcing 'Company')."""
+    cleaned = " ".join((raw_type or "").strip().split())
+    if not cleaned:
+        return "Entity"
+    key = cleaned.lower()
+    if key in _ENTITY_DISPLAY_MAP:
+        return _ENTITY_DISPLAY_MAP[key]
+    if "_" in cleaned:
+        return cleaned.replace("_", " ").title()
+    return cleaned[:80]
+
+
+def parse_requested_row_count(prompt: str) -> int | None:
+    """
+    Parse explicit requested row count N from English or Arabic prompts (normalizing Arabic-Indic
+    digits ٠١٢٣٤٥٦٧٨٩ -> 0123456789), e.g., 'top 10', 'أكثر ١٠ أدوية', '5 vendors'.
+    Returns an integer N (1 <= N <= 100) or None if no explicit count is specified.
+    """
+    if not prompt or not isinstance(prompt, str):
+        return None
+    norm = normalize_multilingual_text(prompt)
+    for pat in _REQUESTED_COUNT_PATTERNS:
+        m = pat.search(norm)
+        if m:
+            try:
+                val = int(m.group(1))
+                if 1 <= val <= 100:
+                    return val
+            except ValueError:
+                continue
+    return None
+
+
+def classify_requested_metric_type(prompt: str) -> str:
+    """
+    Classify whether the prompt asks for:
+      - 'sales_or_market_share': top-selling, sales volume/value, revenue, market share, growth
+      - 'retail_price': pricing tiers, unit/box prices, subscription fees, cost comparison
+      - 'general': qualitative or mixed brief
+    """
+    norm = normalize_multilingual_text(prompt or "")
+    has_sales = bool(
+        re.search(
+            r"(?:\b(?:top[\s-]*selling|best[\s-]*selling|most\s+sold|sales|revenue|market\s+share|"
+            r"turnover|units?\s+sold|volume|growth|rank(?:ing|ed)?|top\s+\d+\s+(?:drugs?|medicines?|brands?))\b|"
+            r"(?:مبيعا|مبيعات|الاكثر\s+مبيعا|اكثر\s+\d*\s*(?:الادويه|ادويه)\s+مبيعا|حصه\s+سوقيه|الحصه\s+السوقيه|نمو|ايرادات))",
+            norm,
+        )
+    )
+    has_price = bool(
+        re.search(
+            r"(?:\b(?:pricing|price|prices|cost|costs|subscription|per[\s-]*seat|tiers?|fees?|rates?)\b|"
+            r"(?:اسعار|سعر\s+العبوه|سعر\s+الدواء|تكلفه))",
+            norm,
+        )
+    )
+    if has_sales and not has_price:
+        return "sales_or_market_share"
+    if has_price and not has_sales:
+        return "retail_price"
+    if has_sales:
+        return "sales_or_market_share"
+    return "general"
+
+
+def is_retail_box_price(metrics_text: str, source_url: str = "", source_text: str = "") -> bool:
+    """
+    Return True when `metrics_text` (or its source) represents a retail unit/box/pharmacy price
+    (e.g., '800 ج.م', '231 EGP' from dwaprice.com) rather than sales/revenue/market-share data.
+    """
+    url_l = (source_url or "").lower()
+    if any(dom in url_l for dom in _RETAIL_PRICE_LIST_DOMAINS):
+        # Pharmacy price-list sites only publish retail box prices unless explicit sales scale appears
+        if not _SALES_SCALE_MARKERS_RE.search(normalize_multilingual_text(metrics_text or "")):
+            return True
+
+    norm_m = normalize_multilingual_text(metrics_text or "")
+    if not norm_m or is_sparse_metric(norm_m):
+        return False
+    # If metric contains billion/million/thousand/share/%/units-sold/sales scale, it is NOT a retail box price
+    if _SALES_SCALE_MARKERS_RE.search(norm_m):
+        return False
+    # Look for currency/box-price indicator with a small numeric figure (< 50,000) and no scale word
+    if _RETAIL_UNIT_PRICE_RE.search(norm_m):
+        nums = extract_metric_numbers(norm_m)
+        if nums:
+            try:
+                if all(float(n) < 50000 for n in nums):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _parse_period_components(text: str) -> tuple[int | None, str | None, str | None]:
+    """
+    Extract (year, subperiod_key, display_label) from a period string or prompt.
+    Examples:
+      'أبريل 2026' -> (2026, 'm04', 'April 2026')
+      'September 2026' -> (2026, 'm09', 'September 2026')
+      'H1 2026' -> (2026, 'h1', 'H1 2026')
+      'Q2 2025' -> (2025, 'q2', 'Q2 2025')
+      '2026' -> (2026, None, '2026')
+    """
+    norm = normalize_multilingual_text(text or "")
+    if not norm:
+        return None, None, None
+
+    year_m = re.search(r"\b(20(?:1\d|2\d|30))\b", norm)
+    year = int(year_m.group(1)) if year_m else None
+
+    # Check Half / Quarter first
+    hq_m = re.search(r"\b([hq])([1-4])\b", norm)
+    if hq_m:
+        kind = hq_m.group(1).upper()
+        num = hq_m.group(2)
+        sub = f"{kind.lower()}{num}"
+        label = f"{kind}{num} {year}" if year else f"{kind}{num}"
+        return year, sub, label
+
+    if "النصف الاول" in norm:
+        return year, "h1", (f"H1 {year}" if year else "H1")
+    if "النصف الثاني" in norm:
+        return year, "h2", (f"H2 {year}" if year else "H2")
+
+    # Check month names (Arabic & English)
+    for token, (m_num, m_disp) in _MONTH_NAME_MAP.items():
+        pat = re.escape(token) if _ARABIC_CHAR_RE.search(token) else rf"\b{re.escape(token)}\b"
+        if re.search(pat, norm):
+            sub = f"m{m_num:02d}"
+            label = f"{m_disp} {year}" if year else m_disp
+            return year, sub, label
+
+    if year is not None:
+        return year, None, str(year)
+    return None, None, None
+
+
+def extract_requested_time_period(prompt: str) -> str | None:
+    """Extract normalized requested time period from prompt (e.g., 'April 2026', 'H1 2026', '2026')."""
+    _, _, label = _parse_period_components(prompt)
+    return label
+
+
+def compare_time_periods(
+    source_period_text: str,
+    requested_period: str | None,
+) -> tuple[str, str]:
+    """
+    Compare a row's source time period against the user's requested period.
+    Returns (status, caveat_note):
+      - ('exact', '') when periods match
+      - ('mismatch', 'Source period: <source> (requested: <requested>)') when periods differ
+      - ('unstated', '') when source has no parseable period (or user requested none)
+    """
+    if not requested_period:
+        return "unstated", ""
+    req_y, req_sub, req_lbl = _parse_period_components(requested_period)
+    src_y, src_sub, src_lbl = _parse_period_components(source_period_text)
+
+    if src_lbl is None:
+        return "unstated", ""
+    if req_y is not None and src_y is not None and req_y != src_y:
+        return "mismatch", f"Source period: {src_lbl} (requested: {req_lbl})"
+    if req_sub is not None and src_sub is not None and req_sub != src_sub:
+        return "mismatch", f"Source period: {src_lbl} (requested: {req_lbl})"
+    if req_sub is not None and src_sub is None and src_y is not None:
+        # User asked for a specific month/quarter (e.g., April 2026) but source is annual-only (2026)
+        return "mismatch", f"Source period: {src_lbl} (requested: {req_lbl})"
+    return "exact", ""
 
 
 def is_homepage_or_root_url(url: str) -> bool:
@@ -830,8 +1122,9 @@ def classify_requested_entity_type(prompt: str) -> str:
         return "therapeutic_category"
     if re.search(
         r"(?:\b(?:top\s+(?:\d+\s+)?(?:drugs?|medicines?|medications?|pharmaceutical\s+products?|rx\s+brands?|drug\s+brands?)|"
-        r"best[\s-]*selling\s+(?:drugs?|medicines?|brands?)|most\s+sold\s+(?:drugs?|medicines?))\b|"
-        r"(?:اكبر\s+(?:\d+\s+)?(?:الادويه|ادويه|الدواء|اصناف\s+دوائيه)|اكثر\s+(?:الادويه|ادويه)\s+مبيعا|افضل\s+الادويه|الادويه\s+الاكثر\s+مبيعا))",
+        r"best[\s-]*selling\s+(?:\d+\s+)?(?:drugs?|medicines?|brands?)|most\s+sold\s+(?:\d+\s+)?(?:drugs?|medicines?))\b|"
+        r"(?:(?:اكبر|اكثر|افضل|اهم|اشهر|ابرز)\s+(?:\d+\s+)?(?:الادويه|ادويه|الدواء|دواء|اصناف\s+دوائيه)|"
+        r"(?:الادويه|ادويه|دواء)\s+(?:الاكثر\s+)?مبيعا))",
         norm,
     ):
         return "drug_product"
@@ -855,11 +1148,14 @@ def is_off_type_entity(
     category: str,
     entity_type: str,
     requested_entity_type: str,
+    *,
+    source_url: str = "",
 ) -> tuple[bool, str | None]:
     """
     Deterministically detect rows that violate `requested_entity_type`, including:
       - Macro total-market summary rows (e.g., 'Total Egypt Pharma Market', 'إجمالي سوق الدواء')
-      - Distributors / wholesalers / companies mixed into a 'drug_product' table
+      - Company directories (zoominfo.com, crunchbase.com, etc.), distributors, manufacturers, or regulators
+        mixed into a 'drug_product' table
       - Clear taxonomy mismatches between row `entity_type` and `requested_entity_type`
     Returns (is_off_type, drop_reason_kind: 'macro_market_total' | 'off_type_entity' | None).
     """
@@ -869,6 +1165,7 @@ def is_off_type_entity(
 
     combined_name = normalize_multilingual_text(f"{name} {category}")
     et_norm = normalize_multilingual_text(entity_type or "")
+    url_l = (source_url or "").lower()
 
     # 1. Macro market totals never belong as rows in entity/product/company tables
     if _MACRO_MARKET_NAME_RE.search(name or "") or _MACRO_MARKET_NAME_RE.search(combined_name) or et_norm in (
@@ -882,26 +1179,43 @@ def is_off_type_entity(
     ):
         return True, "macro_market_total"
 
-    # 2. Strict drug_product enforcement: drop distributors, wholesalers, companies, and therapeutic categories
+    # 2. Strict drug_product enforcement: drop company directories, distributors, manufacturers, regulators, categories
     if req == "drug_product":
+        if url_l and any(dom in url_l for dom in _COMPANY_DIRECTORY_DOMAINS):
+            return True, "off_type_entity"
         if _DISTRIBUTOR_OR_COMPANY_RE.search(name or "") or _DISTRIBUTOR_OR_COMPANY_RE.search(category or ""):
             return True, "off_type_entity"
         if any(
             bad in et_norm
-            for bad in ("distributor", "wholesaler", "company", "manufacturer", "agency", "category", "market", "موزع", "شركه")
+            for bad in (
+                "distributor",
+                "wholesaler",
+                "company",
+                "manufacturer",
+                "regulator",
+                "authority",
+                "agency",
+                "category",
+                "market",
+                "موزع",
+                "شركه",
+                "هيئه",
+            )
         ):
             return True, "off_type_entity"
 
     # 3. Strict therapeutic_category enforcement: drop individual companies/distributors
     if req == "therapeutic_category":
+        if url_l and any(dom in url_l for dom in _COMPANY_DIRECTORY_DOMAINS):
+            return True, "off_type_entity"
         if _DISTRIBUTOR_OR_COMPANY_RE.search(name or "") or any(
             bad in et_norm for bad in ("distributor", "company", "manufacturer", "agency", "vendor", "شركه", "موزع")
         ):
             return True, "off_type_entity"
 
-    # 4. Strict saas_tool / company / vendor / agency: drop explicit distributor/market_total if labelled market
+    # 4. Strict saas_tool / company / vendor / agency: drop explicit drug/category mismatches
     if req in ("saas_tool", "company", "vendor", "agency", "brand"):
-        if et_norm in ("therapeutic_category", "therapeutic category", "drug_product"):
+        if et_norm in ("therapeutic_category", "therapeutic category", "drug_product", "drug / product"):
             return True, "off_type_entity"
 
     return False, None

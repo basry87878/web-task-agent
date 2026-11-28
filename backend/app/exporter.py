@@ -28,6 +28,9 @@ def validate_export_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
                 else "Not found in retrieved sources"
             )
             raw_url = str(row.get("Source URL") or "").strip()
+            raw_et = str(row.get("Entity Type") or row.get("entity_type") or "").strip()
+            raw_conf = str(row.get("Confidence") or row.get("confidence") or "").strip()
+            raw_quote = str(row.get("Evidence Quote") or row.get("evidence_quote") or "").strip()
             item = ResearchItem.model_validate(
                 {
                     "name": str(row.get("Name") or "").strip(),
@@ -35,9 +38,9 @@ def validate_export_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
                     "key_details": str(row.get("Key Details") or "").strip(),
                     "pricing_or_metrics": pricing_val,
                     "notes": str(row.get("Notes") or "—").strip(),
-                    "entity_type": str(row.get("Entity Type") or "Company").strip(),
-                    "confidence": str(row.get("Confidence") or "Medium").strip(),
-                    "evidence_quote": str(row.get("Evidence Quote") or "").strip(),
+                    "entity_type": raw_et if raw_et else "Entity",
+                    "confidence": raw_conf if raw_conf else "Medium",
+                    "evidence_quote": raw_quote,
                     "source_url": raw_url if raw_url else None,
                 }
             )

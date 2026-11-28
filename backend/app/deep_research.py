@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -38,27 +39,35 @@ from app.guardrails import (
     build_bilingual_arabic_queries,
     canonical_entity_key,
     classify_requested_entity_type,
+    classify_requested_metric_type,
     classify_research_intent,
+    compare_time_periods,
     contains_arabic,
     detect_paywalled_query,
     enforce_numeric_metrics_and_period,
     entity_grounded_in_text,
     evidence_quote_supported,
     extract_best_evidence_snippet,
+    extract_metric_numbers,
     extract_negative_exclusions,
     extract_query_terms,
+    extract_requested_time_period,
     filter_deep_article_urls,
     filter_relevant_search_hits,
+    format_entity_type_label,
     format_exc,
     is_homepage_or_root_url,
     is_off_type_entity,
+    is_retail_box_price,
     is_root_or_archive_url,
     is_safe_http_url,
     is_sparse_metric,
     matches_excluded_entity,
+    normalize_multilingual_text,
+    parse_requested_row_count,
+    query_expects_numeric_metrics,
     redact_secrets,
     sanitize_source_notes,
-    verify_numbers_near_entity,
     wrap_sandbox,
 )
 from app.providers.deep_router import (
@@ -74,6 +83,7 @@ from app.schemas import (
     _normalize_entity_level_key,
     compute_row_confidence,
     normalize_url,
+    rank_and_trim_rows,
 )
 
 CHECKPOINT_DIR = (
@@ -729,6 +739,9 @@ async def _extract_rows_from_batch(
 
     excl_list = exclusions or []
     requested_type = entity_level or classify_requested_entity_type(prompt)
+    requested_metric_type = classify_requested_metric_type(prompt)
+    requested_period = extract_requested_time_period(prompt)
+    expects_numeric = query_expects_numeric_metrics(prompt)
     filtered_batch = filter_deep_article_urls(batch)
 
     source_id_map: dict[int, str] = {}
@@ -743,7 +756,8 @@ async def _extract_rows_from_batch(
             continue
         src_idx += 1
         norm_u = normalize_url(hit.url)
-        body = (hit.text or hit.snippet or "").strip()[:3200]
+        # Preserve full fetched page text (up to 4500 chars) so ranked Top-10 articles are never clipped at item #3
+        body = (hit.text or hit.snippet or "").strip()[:4500]
         combined_text = f"{hit.title}\n{body}".strip()
         source_id_map[src_idx] = hit.url
         source_text_map[src_idx] = combined_text
@@ -758,16 +772,28 @@ async def _extract_rows_from_batch(
     if not source_blocks:
         return []
 
+    requested_n = parse_requested_row_count(prompt)
+    full_list_hint = (
+        f"FULL-LIST EXTRACTION: When a single high-authority page contains a ranked list "
+        f"(e.g., Top {requested_n or 10} items), extract ALL matching ranked items present on that page "
+        f"(up to {requested_n or 15} items) — do NOT stop after 2-3 items.\n"
+    )
+    metric_hint = (
+        "METRIC TYPE: sales_or_market_share — extract ONLY sales/revenue/market-share/volume/growth figures. "
+        "Do NOT extract retail pharmacy box/unit prices (e.g., '800 EGP/box' from price-list sites).\n"
+        if requested_metric_type == "sales_or_market_share"
+        else ""
+    )
     paywall_block = f"{paywall_guidance}\n" if paywall_guidance else ""
     user_msg = (
         f"USER RESEARCH BRIEF:\n{wrap_sandbox('user_request', prompt)}\n\n"
         f"REQUESTED_ENTITY_TYPE: {requested_type} (set matches_requested_entity=true ONLY for this exact entity type)\n"
-        f"{paywall_block}"
+        f"{metric_hint}{full_list_hint}{paywall_block}"
         f"NUMBERED SOURCES (cite ONLY integer `source_id` [1], [2], [3]... — ONE source per row, NO cross-source merging):\n"
         f"{wrap_sandbox('untrusted_web_content', chr(10).join(source_blocks))}\n\n"
         "Extract ONLY concrete, source-verified entities that strictly match REQUESTED_ENTITY_TYPE "
         "and negative exclusions. Zero padding — return `{\"items\": []}` if none strictly match. "
-        "Every claim and number MUST come from the SINGLE assigned `source_id` within ~300 chars of the entity name. "
+        "Every claim and number MUST come from the SINGLE assigned `source_id`. "
         "Use `notes` ONLY for Source Period & Caveats (zero generic advice)."
     )
 
@@ -776,7 +802,7 @@ async def _extract_rows_from_batch(
             client,
             EXTRACTOR_SYSTEM_PROMPT,
             user_msg,
-            max_tokens=3200,
+            max_tokens=4800,
             prefer_strong_model=True,
         )
     except Exception:
@@ -787,6 +813,7 @@ async def _extract_rows_from_batch(
         return []
 
     target_level_key = _normalize_entity_level_key(requested_type) if requested_type else ""
+    target_level_display = format_entity_type_label(requested_type)
     validated_rows: list[dict[str, str]] = []
     for raw in raw_items:
         if not isinstance(raw, dict):
@@ -798,20 +825,9 @@ async def _extract_rows_from_batch(
             continue
 
         candidate_cat = redact_secrets(str(raw.get("category") or "General").strip())[:120]
-        raw_entity_type = redact_secrets(str(raw.get("entity_type") or requested_type or "Company").strip())[:80]
+        raw_entity_type = redact_secrets(str(raw.get("entity_type") or requested_type).strip())[:80]
         matches_flag = raw.get("matches_requested_entity", True)
         raw_metrics_text = redact_secrets(str(raw.get("pricing_or_metrics") or "").strip())[:250]
-
-        # Deterministic entity-type consistency filter in Python
-        is_off, off_kind = is_off_type_entity(
-            candidate_name, candidate_cat, raw_entity_type, requested_type
-        )
-        if matches_flag is False or is_off:
-            if dropped_counter is not None:
-                dropped_counter[0] += 1
-            if off_kind == "macro_market_total" and macro_facts is not None and raw_metrics_text and not is_sparse_metric(raw_metrics_text):
-                macro_facts.append(f"{candidate_name}: {raw_metrics_text}")
-            continue
 
         # Deterministic `source_id -> exact_url` mapping (no fake domain fallbacks!)
         raw_sid = raw.get("source_id")
@@ -820,6 +836,27 @@ async def _extract_rows_from_batch(
             parsed_sid = raw_sid
         elif isinstance(raw_sid, str) and raw_sid.strip().isdigit():
             parsed_sid = int(raw_sid.strip())
+
+        preview_url = (
+            source_id_map.get(parsed_sid, "")
+            if parsed_sid is not None
+            else str(raw.get("source_url") or "").strip()
+        )
+
+        # Deterministic entity-type consistency filter in Python (drops company directories, manufacturers, regulators, macro totals)
+        is_off, off_kind = is_off_type_entity(
+            candidate_name,
+            candidate_cat,
+            raw_entity_type,
+            requested_type,
+            source_url=preview_url,
+        )
+        if matches_flag is False or is_off:
+            if dropped_counter is not None:
+                dropped_counter[0] += 1
+            if off_kind == "macro_market_total" and macro_facts is not None and raw_metrics_text and not is_sparse_metric(raw_metrics_text):
+                macro_facts.append(f"{candidate_name}: {raw_metrics_text}")
+            continue
 
         canonical_url: str | None = None
         cited_text = ""
@@ -838,12 +875,10 @@ async def _extract_rows_from_batch(
                 cited_text = mapped_text
                 source_status = "verified_deep_url"
             else:
-                # Missing, invalid, or root/archive source_id -> try 1 targeted retry; if still fails, source_url=None & Low!
                 cited_text = mapped_text
                 source_status = "unverified_or_root"
                 cap_low = True
         else:
-            # Backwards-compatible handling when a test mock returns raw `source_url` without `source_id`
             candidate_url = str(raw.get("source_url") or "").strip()
             if not candidate_url or not is_safe_http_url(candidate_url):
                 source_status = "unverified_or_root"
@@ -863,7 +898,6 @@ async def _extract_rows_from_batch(
                         canonical_url = url_lookup[norm]
                         source_status = "verified_deep_url"
                 else:
-                    # Do NOT fabricate a fake domain-fallback link!
                     source_status = "unverified_or_root"
                     cap_low = True
 
@@ -900,28 +934,50 @@ async def _extract_rows_from_batch(
             if dropped_counter is not None:
                 dropped_counter[0] += 1
 
-        # Enforce numeric metrics, time period, and 300-char proximity check against SINGLE source text
+        # Post-extraction metric-type check: reject retail box prices on sales/market-share queries
+        # NOTE: No tight 300-char proximity cutoff on Deep Research full-page text!
         time_period = redact_secrets(str(raw.get("time_period") or "").strip())[:80]
         metrics_val = raw_metrics_text if raw_metrics_text else "Not found in retrieved sources"
-        metrics_val, qual_rejected, _ = enforce_numeric_metrics_and_period(
-            metrics_val,
-            prompt=prompt,
-            source_text=cited_text,
-            time_period=time_period,
-        )
-        if qual_rejected:
-            cap_low = True
+        extra_caveats: list[str] = []
 
-        if cited_text and not is_sparse_metric(metrics_val):
-            near_ok, _ = verify_numbers_near_entity(
-                candidate_name,
+        if requested_metric_type == "sales_or_market_share" and is_retail_box_price(
+            metrics_val, source_url=canonical_url or "", source_text=cited_text
+        ):
+            metrics_val = "Not found in retrieved sources"
+            cap_low = True
+            extra_caveats.append("Retail unit price excluded (requested sales/market share)")
+        else:
+            metrics_val, qual_rejected, _ = enforce_numeric_metrics_and_period(
                 metrics_val,
-                cited_text,
-                window_chars=300,
+                prompt=prompt,
+                source_text=cited_text,
+                time_period=time_period,
             )
-            if not near_ok:
-                metrics_val = "Not found in retrieved sources"
+            if qual_rejected:
                 cap_low = True
+
+            # Full-page grounding check (without tight char-proximity cutoff): verify extracted digits exist in assigned full page
+            if cited_text and not is_sparse_metric(metrics_val):
+                norm_page = re.sub(r"(?<=\d),(?=\d{3}\b)", "", normalize_multilingual_text(cited_text))
+                nums = extract_metric_numbers(metrics_val)
+                if nums and not all(
+                    bool(re.search(rf"(?<!\d){re.escape(n)}(?!\d)", norm_page))
+                    or ("." in n and bool(re.search(rf"(?<!\d){re.escape(n.rstrip('0').rstrip('.'))}(?!\d)", norm_page)))
+                    for n in nums
+                ):
+                    metrics_val = "Not found in retrieved sources"
+                    cap_low = True
+
+        # Period mismatch caveat (e.g., September 2026 vs requested April 2026)
+        period_status, period_caveat = compare_time_periods(
+            f"{time_period} {metrics_val}",
+            requested_period,
+        )
+        period_mismatch = period_status == "mismatch"
+        if period_caveat:
+            extra_caveats.append(period_caveat)
+        if source_status == "unverified_or_root":
+            extra_caveats.append("Unverified or root-domain source")
 
         raw_quote = redact_secrets(str(raw.get("evidence_quote") or "").strip())[:320]
         if cited_text:
@@ -931,7 +987,9 @@ async def _extract_rows_from_batch(
                 raw_quote = extract_best_evidence_snippet(candidate_name, cited_text)
 
         if target_level_key and _normalize_entity_level_key(raw_entity_type) == target_level_key:
-            raw_entity_type = requested_type
+            display_entity_type = target_level_display
+        else:
+            display_entity_type = format_entity_type_label(raw_entity_type)
 
         row_confidence = compute_row_confidence(
             source_url=canonical_url,
@@ -940,11 +998,13 @@ async def _extract_rows_from_batch(
             evidence_quote=raw_quote,
             source_text=cited_text,
             cap_low=cap_low,
+            expects_numeric_metric=expects_numeric,
+            period_mismatch=period_mismatch,
         )
         notes_val = sanitize_source_notes(
             redact_secrets(str(raw.get("notes") or "").strip()),
-            time_period=time_period,
-            scope_caveat="Unverified or root-domain source" if source_status == "unverified_or_root" else "",
+            time_period="" if period_caveat else time_period,
+            scope_caveat=" | ".join(extra_caveats),
         )
 
         try:
@@ -956,7 +1016,7 @@ async def _extract_rows_from_batch(
                     "pricing_or_metrics": metrics_val,
                     "time_period": time_period,
                     "notes": notes_val,
-                    "entity_type": raw_entity_type,
+                    "entity_type": display_entity_type,
                     "matches_requested_entity": True,
                     "confidence": row_confidence,
                     "evidence_quote": raw_quote,
@@ -1084,30 +1144,55 @@ async def _verify_and_refine_rows(
         if not entity_grounded_in_text(entity_name, final_corpus):
             continue
 
+        requested_metric_type = classify_requested_metric_type(job.prompt)
+        requested_period = extract_requested_time_period(job.prompt)
+        expects_numeric = query_expects_numeric_metrics(job.prompt)
+
         new_metrics = redact_secrets(
             str(refined.get("pricing_or_metrics") or row.get("Pricing / Metrics") or "Not found in retrieved sources").strip()
         )[:250]
-        new_metrics, qual_rej, _ = enforce_numeric_metrics_and_period(
-            new_metrics,
-            prompt=job.prompt,
-            source_text=final_corpus,
-            time_period=str(refined.get("time_period") or ""),
-        )
-        cap_low = qual_rej
-        if final_corpus and not is_sparse_metric(new_metrics):
-            near_ok, _ = verify_numbers_near_entity(
-                entity_name, new_metrics, final_corpus, window_chars=300
+        time_period_v = redact_secrets(str(refined.get("time_period") or "").strip())[:80]
+        extra_v_caveats: list[str] = []
+        cap_low = False
+
+        if requested_metric_type == "sales_or_market_share" and is_retail_box_price(
+            new_metrics, source_url=new_url, source_text=final_corpus
+        ):
+            new_metrics = "Not found in retrieved sources"
+            cap_low = True
+            extra_v_caveats.append("Retail unit price excluded (requested sales/market share)")
+        else:
+            new_metrics, qual_rej, _ = enforce_numeric_metrics_and_period(
+                new_metrics,
+                prompt=job.prompt,
+                source_text=final_corpus,
+                time_period=time_period_v,
             )
-            if not near_ok:
-                new_metrics = "Not found in retrieved sources"
-                cap_low = True
+            cap_low = qual_rej
+            # Full-page number grounding without tight char-proximity cutoff
+            if final_corpus and not is_sparse_metric(new_metrics):
+                norm_page = re.sub(r"(?<=\d),(?=\d{3}\b)", "", normalize_multilingual_text(final_corpus))
+                nums = extract_metric_numbers(new_metrics)
+                if nums and not all(
+                    bool(re.search(rf"(?<!\d){re.escape(n)}(?!\d)", norm_page))
+                    or ("." in n and bool(re.search(rf"(?<!\d){re.escape(n.rstrip('0').rstrip('.'))}(?!\d)", norm_page)))
+                    for n in nums
+                ):
+                    new_metrics = "Not found in retrieved sources"
+                    cap_low = True
+
+        p_status, p_caveat = compare_time_periods(f"{time_period_v} {new_metrics}", requested_period)
+        period_mismatch = p_status == "mismatch"
+        if p_caveat:
+            extra_v_caveats.append(p_caveat)
 
         new_details = redact_secrets(
             str(refined.get("key_details") or row.get("Key Details") or "").strip()
         )[:500]
         new_notes = sanitize_source_notes(
             redact_secrets(str(refined.get("notes") or row.get("Notes") or "").strip()),
-            time_period=str(refined.get("time_period") or ""),
+            time_period="" if p_caveat else time_period_v,
+            scope_caveat=" | ".join(extra_v_caveats),
         )
         new_quote = redact_secrets(str(refined.get("evidence_quote") or "").strip())[:320]
         if new_quote and not evidence_quote_supported(new_quote, final_corpus):
@@ -1128,6 +1213,8 @@ async def _verify_and_refine_rows(
             evidence_quote=new_quote,
             source_text=final_corpus,
             cap_low=cap_low,
+            expects_numeric_metric=expects_numeric,
+            period_mismatch=period_mismatch,
         )
 
         row["Key Details"] = new_details or row["Key Details"]
@@ -1139,7 +1226,28 @@ async def _verify_and_refine_rows(
         row["_source_status"] = final_status
 
 
-def start_deep_research_job(prompt: str, target_rows: int | None = 100) -> DeepJobState:
+def resolve_deep_target_rows(
+    prompt: str,
+    target_rows: int | None = 100,
+    *,
+    target_rows_manual: bool = False,
+) -> int | None:
+    """
+    Respect explicit row count N from the prompt (English + Arabic-Indic digits) when the user
+    has not manually overridden `target_rows`.
+    """
+    prompt_n = parse_requested_row_count(prompt)
+    if prompt_n is not None and not target_rows_manual:
+        return prompt_n
+    return target_rows if (target_rows is not None and target_rows > 0) else None
+
+
+def start_deep_research_job(
+    prompt: str,
+    target_rows: int | None = 100,
+    *,
+    target_rows_manual: bool = False,
+) -> DeepJobState:
     """
     Run the pre-search intent & arithmetic/injection router BEFORE calling any search/scrape provider.
     Short-circuits pure math, unit conversions, and gibberish immediately with 0 rows and 0 API calls.
@@ -1152,13 +1260,19 @@ def start_deep_research_job(prompt: str, target_rows: int | None = 100) -> DeepJ
     if decision.action in ("block_injection", "invalid"):
         raise ValueError(decision.message)
 
+    resolved_target = resolve_deep_target_rows(
+        decision.cleaned_prompt,
+        target_rows,
+        target_rows_manual=target_rows_manual,
+    )
+
     if decision.action == "short_circuit":
         job_id = uuid.uuid4().hex[:12]
         title = "Direct Calculation" if decision.calculation_result else "Out of Scope for B2B Research"
         job = DeepJobState(
             job_id=job_id,
             prompt=decision.cleaned_prompt,
-            target_rows=target_rows if (target_rows is not None and target_rows > 0) else None,
+            target_rows=resolved_target,
             status="completed",
             wave=0,
             queries_completed=0,
@@ -1196,17 +1310,18 @@ def start_deep_research_job(prompt: str, target_rows: int | None = 100) -> DeepJ
         for old in finished[: max(1, len(_JOBS) - _MAX_IN_MEMORY_JOBS + 1)]:
             _JOBS.pop(old.job_id, None)
 
-    normalized_target = target_rows if (target_rows is not None and target_rows > 0) else None
     job_id = uuid.uuid4().hex[:12]
     router_preview = DeepRouter()
     paywall_info = detect_paywalled_query(cleaned_or_err)
+    req_entity = classify_requested_entity_type(cleaned_or_err)
     job = DeepJobState(
         job_id=job_id,
         prompt=cleaned_or_err,
-        target_rows=normalized_target,
+        target_rows=resolved_target,
         status="planning",
         active_providers=router_preview.active_provider_labels(),
         title=f"Deep Research: {cleaned_or_err[:70]}",
+        entity_level=format_entity_type_label(req_entity),
         data_limitation_notice=str(paywall_info["notice"]) if paywall_info else None,
     )
     _JOBS[job_id] = job
@@ -1224,17 +1339,28 @@ async def _run_deep_job(job: DeepJobState) -> None:
     exclusions = extract_negative_exclusions(job.prompt)
     paywall_info = detect_paywalled_query(job.prompt)
     paywall_guidance = str(paywall_info["augmented_guidance"]) if paywall_info else None
+    requested_entity_type = classify_requested_entity_type(job.prompt)
+    requested_metric_type = classify_requested_metric_type(job.prompt)
+    requested_period = extract_requested_time_period(job.prompt)
     if not job.entity_level:
-        job.entity_level = classify_requested_entity_type(job.prompt)
+        job.entity_level = format_entity_type_label(requested_entity_type)
+
     empty_waves = 0
-    row_ceiling = job.target_rows if job.target_rows is not None else MAX_CONTINUOUS_ROWS
+    final_cap = job.target_rows if (job.target_rows is not None and job.target_rows > 0) else None
+    is_small_n = final_cap is not None and final_cap <= 25
+    # For small N (<= 25), gather up to ceil(N * 1.5) candidates over max 4 waves, then rank & trim to exact N
+    candidate_ceiling = math.ceil(final_cap * 1.5) if is_small_n and final_cap else (final_cap or MAX_CONTINUOUS_ROWS)
+    max_waves = 4 if is_small_n else MAX_WAVES_HARD_CAP
 
     try:
         async with DeepRouter() as router:
             search_sem = asyncio.Semaphore(4)
 
-            while not job.stop_requested and job.wave < MAX_WAVES_HARD_CAP:
-                if len(job.rows) >= row_ceiling:
+            while not job.stop_requested and job.wave < max_waves:
+                high_conf_count = sum(1 for r in job.rows if r.get("Confidence") == "High")
+                if is_small_n and final_cap is not None and high_conf_count >= final_cap:
+                    break
+                if len(job.rows) >= candidate_ceiling:
                     break
                 if not router.healthy_discovery_providers():
                     break
@@ -1251,12 +1377,12 @@ async def _run_deep_job(job: DeepJobState) -> None:
                     len(job.rows),
                     sample_names,
                     paywall_guidance=paywall_guidance,
-                    locked_entity_level=job.entity_level,
+                    locked_entity_level=requested_entity_type,
                 )
                 if job.wave == 1 and planned_title:
                     job.title = planned_title
                 if not job.entity_level and planned_entity_level:
-                    job.entity_level = planned_entity_level
+                    job.entity_level = format_entity_type_label(planned_entity_level)
 
                 if not wave_queries or job.stop_requested:
                     break
@@ -1315,12 +1441,12 @@ async def _run_deep_job(job: DeepJobState) -> None:
                 job.providers_exhausted = router.exhausted_provider_labels()
                 job.pages_fetched = list(router.fetched_pages)
 
-                # STEP 4: EXTRACT (Strict evidence-only + domain-fallback 1-retry)
+                # STEP 4: EXTRACT (Full-list extraction for smaller batches so ranked Top-N articles extract all items)
                 job.status = "extracting"
                 new_rows_this_wave = 0
-                batch_size = 6
+                batch_size = 3 if is_small_n else 6
                 for i in range(0, len(wave_hits), batch_size):
-                    if job.stop_requested or len(job.rows) >= row_ceiling:
+                    if job.stop_requested or len(job.rows) >= candidate_ceiling:
                         break
                     batch = wave_hits[i : i + batch_size]
                     extracted = await _extract_rows_from_batch(
@@ -1329,7 +1455,7 @@ async def _run_deep_job(job: DeepJobState) -> None:
                         batch,
                         exclusions=exclusions,
                         router=router,
-                        entity_level=job.entity_level,
+                        entity_level=requested_entity_type,
                         paywall_guidance=paywall_guidance,
                         audit_queries=job.queries_executed,
                         dropped_counter=dropped_counter,
@@ -1339,7 +1465,7 @@ async def _run_deep_job(job: DeepJobState) -> None:
                     job.pages_fetched = list(router.fetched_pages)
                     job.dropped_or_flagged_count = dropped_counter[0]
                     for row in extracted:
-                        if len(job.rows) >= row_ceiling:
+                        if len(job.rows) >= candidate_ceiling:
                             break
                         canon_key = canonical_entity_key(row["Name"])
                         if not canon_key:
@@ -1360,6 +1486,10 @@ async def _run_deep_job(job: DeepJobState) -> None:
                     if len(job.rows) - job.last_checkpoint_rows >= CHECKPOINT_EVERY_ROWS:
                         save_job_checkpoint(job, write_exports=True)
 
+                    if is_small_n and final_cap is not None:
+                        if sum(1 for r in job.rows if r.get("Confidence") == "High") >= final_cap:
+                            break
+
                 # Ensure at least 1 export checkpoint exists as soon as first rows arrive
                 if job.rows and not job.has_export:
                     save_job_checkpoint(job, write_exports=True)
@@ -1373,7 +1503,8 @@ async def _run_deep_job(job: DeepJobState) -> None:
                 else:
                     empty_waves = 0
 
-                if len(job.rows) >= row_ceiling or job.stop_requested:
+                high_conf_count = sum(1 for r in job.rows if r.get("Confidence") == "High")
+                if (is_small_n and final_cap is not None and high_conf_count >= final_cap) or len(job.rows) >= candidate_ceiling or job.stop_requested:
                     break
 
                 # Safe wave pacing to stay within Render RAM & provider rate limits
@@ -1393,9 +1524,18 @@ async def _run_deep_job(job: DeepJobState) -> None:
                 job.providers_used = router.used_provider_labels()
                 job.providers_exhausted = router.exhausted_provider_labels()
 
-        # Strip internal helper keys before finalizing rows
+        # Strip internal helper keys before final ranking & trimming
         for row in job.rows:
             row.pop("_source_status", None)
+
+        # Rank candidates by Confidence > Grounded requested metric > Period match, and trim to exact N (never pad)
+        if final_cap is not None:
+            job.rows = rank_and_trim_rows(
+                job.rows,
+                final_cap,
+                requested_metric_type=requested_metric_type,
+                requested_period=requested_period,
+            )
 
         low_or_sparse = sum(
             1
@@ -1415,6 +1555,8 @@ async def _run_deep_job(job: DeepJobState) -> None:
             + macro_suffix
         )
         job.finished_at = time.monotonic()
+        # Force fresh export rewrite so downloaded .xlsx/.csv reflect the final ranked/trimmed rows & all 9 columns
+        job.last_checkpoint_rows = -1
         save_job_checkpoint(job, write_exports=bool(job.rows))
     except Exception:
         job.status = "error"
