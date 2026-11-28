@@ -121,8 +121,9 @@ class TestStandardSearchUpgrade(unittest.TestCase):
             if url_str.startswith("https://s.jina.ai/"):
                 jina_calls.append(url_str)
                 self.assertIn(expected_encoded, url_str)
-                self.assertEqual(request.headers.get("x-token-budget"), "40000")
+                self.assertIsNone(request.headers.get("x-token-budget"))
                 self.assertEqual(request.headers.get("x-retain-images"), "none")
+                self.assertEqual(request.headers.get("x-timeout"), "10")
                 return httpx.Response(
                     200,
                     json={
@@ -130,7 +131,7 @@ class TestStandardSearchUpgrade(unittest.TestCase):
                             {
                                 "title": "Almal Egypt Pharma H1 2026",
                                 "url": "https://almalnews.com/2026/04/egypt-pharma-sales",
-                                "content": "Panadol recorded EGP 920M in retail pharmacy sales in April 2026.",
+                                "content": "Panadol recorded EGP 920M in retail pharmacy sales in April 2026. " + ("X" * 4000),
                             }
                         ]
                     },
@@ -168,6 +169,8 @@ class TestStandardSearchUpgrade(unittest.TestCase):
         self.assertNotIn("https://souqaldawaa.com/category/drugs/", urls)
         souq_src = next(s for s in res.sources if "souqaldawaa.com" in s.url)
         self.assertIn("Much richer Linkup full-page text", souq_src.text)
+        almal_src = next(s for s in res.sources if "almalnews.com" in s.url)
+        self.assertLessEqual(len(almal_src.text), std_ret.MAX_SOURCE_TEXT_CHARS)
         self.assertEqual(list(res.source_id_map.keys()), [1, 2])
 
         # Graceful degradation when Linkup times out and Jina returns HTTP 429
@@ -175,7 +178,7 @@ class TestStandardSearchUpgrade(unittest.TestCase):
             if "linkup.so" in str(request.url):
                 raise httpx.ReadTimeout("Linkup timeout")
             if "s.jina.ai" in str(request.url):
-                return httpx.Response(429, text="Rate limited")
+                return httpx.Response(429, text="Rate limited for token jina-test")
             return httpx.Response(404)
 
         async def _run_degraded() -> std_ret.StandardRetrievalResult:
@@ -195,14 +198,17 @@ class TestStandardSearchUpgrade(unittest.TestCase):
         degraded = asyncio.run(_run_degraded())
         self.assertEqual(degraded.providers_used, ["Tavily"])
         self.assertGreaterEqual(len(degraded.sources), 1)
+        # Jina HTTP 429 status is captured in errors for Run Audit observability
+        self.assertTrue(any("Jina" in err and "429" in err for err in degraded.errors))
 
     # -----------------------------------------------------------------------
     # 2, 3, 4, 5, 6: Strict Enum Filtering, Zero Domain Fallback, Notes Scrub,
     # gemini-3.8-flash Default, & 9-Column Standard .xlsx/.csv Export
     # -----------------------------------------------------------------------
     def test_standard_pipeline_enum_source_id_notes_scrub_model_and_export(self) -> None:
-        # Verify default STANDARD_EXTRACTION_MODEL == "gemini-3.8-flash"
-        self.assertEqual(config_mod.STANDARD_EXTRACTION_MODEL, "gemini-3.8-flash")
+        # Verify default STANDARD_EXTRACTION_MODEL == "gemini-3.5-flash-lite" and 12s timeout cap
+        self.assertEqual(config_mod.STANDARD_EXTRACTION_MODEL, "gemini-3.5-flash-lite")
+        self.assertEqual(config_mod.STANDARD_EXTRACTION_TIMEOUT_SECONDS, 12.0)
 
         # Strict Literal enum rejects hardcoded "Entity"
         with self.assertRaises(ValidationError):
@@ -345,8 +351,8 @@ class TestStandardSearchUpgrade(unittest.TestCase):
         ):
             outcome = agent_mod.run_research(prompt)
 
-        # Used gemini-3.8-flash first!
-        self.assertEqual(called_models[0], "gemini-3.8-flash")
+        # Used gemini-3.5-flash-lite first (fast default)!
+        self.assertEqual(called_models[0], "gemini-3.5-flash-lite")
         self.assertEqual(outcome.requested_count, 10)
         self.assertEqual(outcome.run_audit.providers_used, ["Tavily", "Linkup"])
 
@@ -533,6 +539,144 @@ class TestStandardSearchUpgrade(unittest.TestCase):
         self.assertEqual(cleaned_report.items[0].confidence, "Low")
         self.assertGreaterEqual(drop_reasons.get("safety_valve_retained", 0), 1)
         self.assertGreaterEqual(unverified_dropped, 1)
+
+    # -----------------------------------------------------------------------
+    # 9. Provider-Balanced Merging (Tavily Arabic Survives 10 Long Linkup Hits)
+    # -----------------------------------------------------------------------
+    def test_provider_balanced_merging_preserves_tavily_arabic_over_long_linkup(self) -> None:
+        ar_prompt = "قارن بين أكثر ١٠ أدوية مبيعا في السوق المصري، شهر ابريل ٢٠٢٦"
+        # 10 long generic Linkup articles (3,200 chars each)
+        long_linkup = [
+            std_ret.StandardSource(
+                title=f"Global Pharma Overview {i}",
+                url=f"https://example-linkup.com/articles/global-pharma-overview-{i}",
+                text=(f"Generic healthcare market overview article #{i}. " * 120)[:3200],
+                provider="Linkup",
+            )
+            for i in range(1, 11)
+        ]
+        # 6 concise, high-relevance Tavily Arabic drug ranking articles
+        tavily_arabic = [
+            std_ret.StandardSource(
+                title=f"أعلى 10 أدوية مبيعا في السوق المصري 2026 - تقرير {i}",
+                url=f"https://nabd.com/s/18133446{i}/top-10-drugs-egypt-{i}",
+                text=f"تصدر دواء مونجارو وهيبيوتك وأوجمنتين قائمة أكثر 10 أدوية مبيعا في سوق الدواء المصري خلال 2026 بقيمة 621 مليون جنيه.",
+                provider="Tavily",
+            )
+            for i in range(1, 7)
+        ]
+        # 3 Jina sources
+        jina_sources = [
+            std_ret.StandardSource(
+                title=f"Egypt Pharma Report {i}",
+                url=f"https://almalnews.com/2026/pharma-report-{i}",
+                text="تقرير مبيعات الدواء في السوق المصري 2026.",
+                provider="Jina",
+            )
+            for i in range(1, 4)
+        ]
+
+        merged, id_map, _text_map = std_ret.merge_and_index_sources(
+            long_linkup + tavily_arabic + jina_sources,
+            prompt=ar_prompt,
+        )
+        self.assertLessEqual(len(merged), 14)
+        tavily_kept = [s for s in merged if s.provider == "Tavily"]
+        linkup_kept = [s for s in merged if s.provider == "Linkup"]
+        jina_kept = [s for s in merged if s.provider == "Jina"]
+        # All 6 Tavily Arabic results MUST survive (guaranteed quota = 6)
+        self.assertEqual(len(tavily_kept), 6)
+        # Linkup is balanced (at least 4 reserved slots) and Jina gets its 3
+        self.assertGreaterEqual(len(linkup_kept), 4)
+        self.assertEqual(len(jina_kept), 3)
+        # Top-ranked sources [1..6] must be the high-relevance Arabic Tavily articles, NOT long generic Linkup
+        self.assertTrue(all(s.provider == "Tavily" for s in merged[:6]))
+        self.assertEqual(len(id_map), len(merged))
+
+    # -----------------------------------------------------------------------
+    # 10. Zero-Row Recovery Retry Triggers on items=[] with Non-Empty Sources
+    # -----------------------------------------------------------------------
+    def test_zero_row_recovery_retry_when_first_pass_returns_empty_items(self) -> None:
+        prompt = "قارن بين أكثر ١٠ أدوية مبيعا في السوق المصري، شهر ابريل ٢٠٢٦"
+        fake_retrieval = std_ret.StandardRetrievalResult(
+            sources=[
+                std_ret.StandardSource(
+                    source_id=1,
+                    title="أعلى 10 أدوية مبيعا في مصر خلال سبتمبر 2026",
+                    url="https://nabd.com/s/181334463/top-10-drugs-sep-2026",
+                    text="تصدر دواء مونجارو Mounjaro مبيعات السوق المصري بقيمة 621 مليون جنيه خلال سبتمبر 2026.",
+                    provider="Tavily",
+                )
+            ],
+            source_id_map={1: "https://nabd.com/s/181334463/top-10-drugs-sep-2026"},
+            source_text_map={
+                1: "أعلى 10 أدوية مبيعا في مصر خلال سبتمبر 2026\nتصدر دواء مونجارو Mounjaro مبيعات السوق المصري بقيمة 621 مليون جنيه خلال سبتمبر 2026."
+            },
+            providers_used=["Tavily"],
+            provider_counts={"Tavily": 1},
+            queries_executed=[prompt],
+            pages_fetched=["https://nabd.com/s/181334463/top-10-drugs-sep-2026"],
+        )
+
+        empty_first_pass = StandardExtractedReport(
+            title="أكثر 10 أدوية مبيعا في مصر",
+            executive_summary="لم تتوفر بيانات دقيقة لشهر أبريل 2026.",
+            entity_level="Drug / Product",
+            items=[],
+        )
+        recovered_second_pass = StandardExtractedReport(
+            title="أكثر 10 أدوية مبيعا في مصر",
+            executive_summary="أقرب بيانات متاحة من سبتمبر 2026 في السوق المصري.",
+            entity_level="Drug / Product",
+            items=[
+                StandardExtractedItem(
+                    name="مونجارو Mounjaro",
+                    category="أدوية السكري والسمنة",
+                    entity_type="Drug / Product",
+                    matches_requested_entity=True,
+                    key_details="دواء متصدر لمبيعات الصيدليات المصرية.",
+                    pricing_or_metrics="621 مليون جنيه (سبتمبر 2026)",
+                    time_period="سبتمبر 2026",
+                    notes="Source period: September 2026 (requested: April 2026)",
+                    evidence_quote="تصدر دواء مونجارو Mounjaro مبيعات السوق المصري بقيمة 621 مليون جنيه خلال سبتمبر 2026",
+                    source_id=1,
+                )
+            ],
+        )
+
+        invoke_count = {"n": 0}
+        models_called: list[str] = []
+
+        def fake_build_llm(provider, model_name, gemini_key, groq_key):
+            models_called.append(model_name)
+            llm = MagicMock()
+            runner = MagicMock()
+
+            def _invoke(messages):
+                invoke_count["n"] += 1
+                if invoke_count["n"] == 1:
+                    return empty_first_pass
+                # Second call MUST include the recovery instruction
+                self.assertIn("ZERO-ROW RECOVERY PASS", messages[1].content)
+                return recovered_second_pass
+
+            runner.invoke.side_effect = _invoke
+            llm.with_structured_output.return_value = runner
+            return llm
+
+        with (
+            patch.object(agent_mod, "get_gemini_api_key", return_value="fake-gem"),
+            patch.object(agent_mod, "get_tavily_api_key", return_value="fake-tav"),
+            patch.object(agent_mod, "retrieve_standard_sources_sync", return_value=fake_retrieval),
+            patch.object(agent_mod, "_build_llm", side_effect=fake_build_llm),
+        ):
+            outcome = agent_mod.run_research(prompt)
+
+        self.assertEqual(invoke_count["n"], 2)
+        self.assertEqual(models_called[-1], "gemini-3.5-flash-lite")
+        self.assertEqual(len(outcome.rows), 1)
+        self.assertEqual(outcome.rows[0]["Name"], "مونجارو Mounjaro")
+        self.assertEqual(outcome.run_audit.drop_reasons.get("zero_row_retry_used"), 1)
 
 
 if __name__ == "__main__":

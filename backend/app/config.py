@@ -106,7 +106,8 @@ def get_ga_api_secret() -> str | None:
 #   -> Groq qwen/qwen3.8-27b -> Groq openai/gpt-oss-120b
 PRIMARY_MODEL = _get_env("GEMINI_PRIMARY_MODEL", "gemini-4-hydrogen")
 FALLBACK_MODEL = _get_env("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
-STANDARD_EXTRACTION_MODEL = _get_env("STANDARD_EXTRACTION_MODEL", "gemini-3.8-flash") or "gemini-3.8-flash"
+STANDARD_EXTRACTION_MODEL = _get_env("STANDARD_EXTRACTION_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite"
+STANDARD_EXTRACTION_TIMEOUT_SECONDS = float(_get_env("STANDARD_EXTRACTION_TIMEOUT_SECONDS", "12") or "12")
 STANDARD_PROVIDER_TIMEOUT_SECONDS = float(_get_env("STANDARD_PROVIDER_TIMEOUT_SECONDS", "10") or "10")
 _RAW_EXTRACTION_MODEL = _get_env("EXTRACTION_MODEL")
 EXTRACTION_MODEL = _RAW_EXTRACTION_MODEL or PRIMARY_MODEL or "gemini-4-hydrogen"

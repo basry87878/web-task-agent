@@ -9,7 +9,7 @@ Providers (executed concurrently via asyncio.gather with per-provider timeouts):
      with bilingual Arabic + English expansion for Arabic prompts.
   2. Linkup (`LINKUP_API_KEY`) — POST https://api.linkup.so/v1/search (depth="standard", maxResults=8).
   3. Jina Search (`JINA_API_KEY`) — GET https://s.jina.ai/?q=... (at most 1 request per run,
-     X-Token-Budget: 40000, X-Retain-Images: none, X-Timeout: 10).
+     X-Retain-Images: none, X-Timeout: 10; truncated in Python to 3,200 chars/page).
 """
 
 from __future__ import annotations
@@ -17,7 +17,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import logging
-from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse, urlunparse
+import re
+from urllib.parse import parse_qsl, quote_plus, unquote, urlencode, urlparse, urlunparse
 
 import httpx
 from tavily import TavilyClient
@@ -34,6 +35,7 @@ from app.guardrails import (
     extract_query_terms,
     is_root_or_archive_url,
     is_safe_http_url,
+    normalize_multilingual_text,
     redact_secrets,
     score_search_hit_relevance,
 )
@@ -41,6 +43,13 @@ from app.guardrails import (
 logger = logging.getLogger("jobtruth.standard_retrieval")
 
 MAX_SOURCE_TEXT_CHARS = 3200
+DEFAULT_MAX_MERGED_SOURCES = 14
+PROVIDER_SLOT_QUOTAS: dict[str, int] = {
+    "Tavily": 6,
+    "Linkup": 4,
+    "Jina": 4,
+}
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
 _TRACKING_PARAM_PREFIXES = ("utm_", "fbclid", "gclid", "mc_cid", "mc_eid", "ref")
 
 
@@ -190,21 +199,22 @@ async def _fetch_jina_search(
 ) -> list[StandardSource]:
     encoded_q = quote_plus(query.strip())
     url = f"https://s.jina.ai/?q={encoded_q}"
+    jina_timeout = max(1, min(10, int(round(timeout))))
     resp = await client.get(
         url,
         headers={
             "Authorization": f"Bearer {api_key}",
             "Accept": "application/json",
-            "X-Token-Budget": "40000",
             "X-Retain-Images": "none",
-            "X-Timeout": str(max(1, int(round(timeout)))),
+            "X-Timeout": str(jina_timeout),
         },
         timeout=timeout,
     )
-    if resp.status_code in (401, 402, 403, 429):
-        logger.warning("Jina Search returned HTTP %s; degrading gracefully.", resp.status_code)
-        return []
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        body_preview = redact_secrets(" ".join((resp.text or "").split()))[:160]
+        msg = f"HTTP {resp.status_code}" + (f": {body_preview}" if body_preview else "")
+        logger.warning("Jina Search returned %s; degrading gracefully.", msg)
+        raise RuntimeError(msg)
     data = resp.json()
     items = data.get("data", []) if isinstance(data, dict) else []
     sources: list[StandardSource] = []
@@ -227,16 +237,91 @@ async def _fetch_jina_search(
     return sources
 
 
+def _expand_arabic_normalized_terms(terms: set[str]) -> set[str]:
+    """Expand Arabic query terms with normalized prefix-stripped stems (e.g. 'السوق' -> 'سوق', 'المصري' -> 'مصري')."""
+    expanded: set[str] = set()
+    for term in terms:
+        norm = normalize_multilingual_text(term)
+        if not norm:
+            continue
+        expanded.add(norm)
+        if _ARABIC_CHAR_RE.search(norm):
+            # Strip common Arabic definite article / proclitics (ال، وال، بال، لل، فال)
+            for prefix in ("وال", "بال", "كال", "فال", "ال", "لل"):
+                if norm.startswith(prefix) and len(norm) - len(prefix) >= 3:
+                    stem = norm[len(prefix) :]
+                    expanded.add(stem)
+                    if stem.endswith("ي") and len(stem) >= 4:
+                        expanded.add(stem[:-1])  # e.g. 'مصري' -> 'مصر'
+                    break
+            else:
+                if norm.endswith("ي") and len(norm) >= 4:
+                    expanded.add(norm[:-1])
+    return expanded
+
+
+def _score_standard_source(
+    src: StandardSource,
+    q_terms: set[str],
+    expanded_terms: set[str],
+) -> tuple[float, float]:
+    """
+    Score a retrieved source primarily by normalized query-term relevance (including Arabic stems
+    and percent-decoded Arabic URL slugs), using only a tiny capped length tie-breaker so long
+    generic articles never crowd out concise, highly relevant ranking pages.
+    """
+    if not q_terms and not expanded_terms:
+        return (0.0, min(len(src.text), 1200) / 1200.0)
+
+    decoded_url = unquote(src.url or "")
+    base_score, _ = score_search_hit_relevance(
+        q_terms,
+        title=src.title,
+        snippet=src.text[:600],
+        text=src.text[:1600],
+        url=decoded_url,
+    )
+
+    stem_bonus = 0.0
+    if expanded_terms:
+        title_norm = normalize_multilingual_text(f"{src.title} {decoded_url}")
+        body_norm = normalize_multilingual_text(f"{src.title} {src.text[:1600]} {decoded_url}")
+        hits = 0
+        title_hits = 0
+        for term in expanded_terms:
+            if _ARABIC_CHAR_RE.search(term):
+                in_body = term in body_norm
+                in_title = term in title_norm
+            else:
+                pat = rf"\b{re.escape(term)}"
+                in_body = bool(re.search(pat, body_norm))
+                in_title = bool(re.search(pat, title_norm))
+            if in_body:
+                hits += 1
+                if in_title:
+                    title_hits += 1
+        stem_ratio = hits / max(1, len(expanded_terms))
+        stem_title_ratio = title_hits / max(1, len(expanded_terms))
+        stem_bonus = 0.6 * stem_ratio + 0.25 * stem_title_ratio
+
+    relevance = round(base_score + stem_bonus, 4)
+    # Very gentle length tie-breaker capped at 1,200 chars so 3,200-char generic pages never outrank concise matches
+    tiny_richness = round(min(len(src.text), 1200) / 1200.0, 3)
+    return (relevance, tiny_richness)
+
+
 def merge_and_index_sources(
     raw_sources: list[StandardSource],
     *,
     prompt: str = "",
-    max_sources: int = 12,
+    max_sources: int = DEFAULT_MAX_MERGED_SOURCES,
 ) -> tuple[list[StandardSource], dict[int, str], dict[int, str]]:
     """
     Deduplicate sources across providers by normalized URL (keeping richer/longer content),
     filter out root homepages & archive/category pages ONLY when at least 2 deep article URLs
-    remain (never wiping the source pool), rank by query relevance + richness, and assign
+    remain (never wiping the source pool), perform provider-balanced selection (reserving up to
+    6 Tavily, 4 Linkup, and 4 Jina slots up to `max_sources=14`, then backfilling unused quota
+    by relevance), rank by normalized query-term relevance (incl. Arabic stems), and assign
     sequential 1-based integer IDs [1..K].
     """
     deduped: dict[str, StandardSource] = {}
@@ -258,20 +343,48 @@ def merge_and_index_sources(
     deep_candidates = [s for s in merged_list if not is_root_or_archive_url(s.url)]
     working = deep_candidates if len(deep_candidates) >= 2 else merged_list
 
-    # Rank by query-term relevance first, then content richness, so Arabic Top-10 pages rank at the top
     q_terms = extract_query_terms(prompt) if prompt else set()
-    if q_terms:
-        working.sort(
-            key=lambda s: (
-                score_search_hit_relevance(q_terms, title=s.title, snippet=s.text[:500], text=s.text, url=s.url)[0],
-                min(len(s.text), MAX_SOURCE_TEXT_CHARS) / MAX_SOURCE_TEXT_CHARS,
-            ),
-            reverse=True,
-        )
-    else:
-        working.sort(key=lambda s: len(s.text), reverse=True)
+    expanded_terms = _expand_arabic_normalized_terms(q_terms) if q_terms else set()
 
-    selected = working[:max_sources]
+    # Score every candidate once (relevance first, tiny length tie-breaker)
+    scored_map: dict[int, tuple[float, float]] = {
+        id(s): _score_standard_source(s, q_terms, expanded_terms) for s in working
+    }
+
+    # Group by provider and rank within each provider by relevance (preserving provider order on ties)
+    by_provider: dict[str, list[StandardSource]] = {}
+    for s in working:
+        by_provider.setdefault(s.provider or "Unknown", []).append(s)
+    for prov_items in by_provider.values():
+        prov_items.sort(key=lambda s: scored_map[id(s)], reverse=True)
+
+    # Phase 1: Provider-balanced reserved slots (Tavily: 6, Linkup: 4, Jina: 4)
+    selected: list[StandardSource] = []
+    selected_ids: set[int] = set()
+    provider_order = [p for p in ("Tavily", "Linkup", "Jina") if p in by_provider] + [
+        p for p in by_provider if p not in ("Tavily", "Linkup", "Jina")
+    ]
+    for prov in provider_order:
+        quota = PROVIDER_SLOT_QUOTAS.get(prov, 4)
+        for src in by_provider[prov][:quota]:
+            if len(selected) >= max_sources:
+                break
+            if id(src) not in selected_ids:
+                selected.append(src)
+                selected_ids.add(id(src))
+
+    # Phase 2: Backfill any unused slots up to `max_sources` from remaining candidates by relevance
+    if len(selected) < max_sources:
+        leftovers = [s for s in working if id(s) not in selected_ids]
+        leftovers.sort(key=lambda s: scored_map[id(s)], reverse=True)
+        for src in leftovers:
+            if len(selected) >= max_sources:
+                break
+            selected.append(src)
+            selected_ids.add(id(src))
+
+    # Final ordering puts highest-relevance sources at [1], [2], [3]...
+    selected.sort(key=lambda s: scored_map[id(s)], reverse=True)
 
     source_id_map: dict[int, str] = {}
     source_text_map: dict[int, str] = {}
