@@ -30,70 +30,158 @@ StandardEntityType = Literal[
     "Other",
 ]
 
+_STANDARD_ENTITY_CANON_MAP: dict[str, str] = {
+    "drug / product": "Drug / Product",
+    "drug/product": "Drug / Product",
+    "drug_product": "Drug / Product",
+    "drug": "Drug / Product",
+    "medicine": "Drug / Product",
+    "medication": "Drug / Product",
+    "product": "Drug / Product",
+    "brand": "Drug / Product",
+    "therapeutic category": "Therapeutic Category",
+    "therapeutic_category": "Therapeutic Category",
+    "category": "Therapeutic Category",
+    "company": "Company",
+    "manufacturer": "Company",
+    "vendor": "Company",
+    "agency": "Company",
+    "distributor": "Distributor",
+    "wholesaler": "Distributor",
+    "market total": "Market Total",
+    "market_total": "Market Total",
+    "total market": "Market Total",
+    "service / tool": "Service / Tool",
+    "service/tool": "Service / Tool",
+    "saas_tool": "Service / Tool",
+    "saas / tool": "Service / Tool",
+    "saas": "Service / Tool",
+    "software": "Service / Tool",
+    "tool": "Service / Tool",
+    "service": "Service / Tool",
+    "platform": "Service / Tool",
+    "other": "Other",
+}
+
 
 class StandardExtractedItem(BaseModel):
     """
-    Strict Normal Search LLM extraction row schema:
-      - `entity_type` is a REQUIRED Literal enum (never defaults to 'Entity' or 'Company')
-      - `matches_requested_entity` is REQUIRED
-      - `source_id` is a REQUIRED integer referencing [1..K] (NEVER a raw URL string)
-      - `notes` is strictly Source Period & Caveats ONLY (no generic advice)
+    Lean Gemini-safe Normal Search LLM extraction row schema.
+    NOTE: Intentionally omits JSON-schema minLength/maxLength/minimum constraints so Gemini's
+    grammar-constrained decoder never hits 400 'too many states for serving'. All bounds and
+    defensive parsing are enforced in Python validators below.
     """
 
-    name: str = Field(..., min_length=1, max_length=160)
-    category: str = Field(..., min_length=1, max_length=120)
-    entity_type: StandardEntityType = Field(
-        ...,
-        description="Exact entity classification from the strict enum.",
-    )
-    matches_requested_entity: bool = Field(
-        ...,
-        description="True ONLY if this row strictly matches REQUESTED_ENTITY_TYPE (False for distributors, manufacturers, or market totals on drug queries).",
-    )
-    key_details: str = Field(
-        ...,
-        min_length=1,
-        max_length=500,
-        description="Qualitative insights strictly supported by the assigned source_id text.",
-    )
-    pricing_or_metrics: str = Field(
-        default="Not publicly listed",
-        max_length=250,
-        description="Exact numeric figure/pricing + time_period from ONE single source_id, or 'Not publicly listed'. Zero qualitative filler.",
-    )
-    time_period: str = Field(
-        default="",
-        max_length=80,
-        description="Exact time period stated in the source for the metric (e.g., 'April 2026', 'H1 2026', 'monthly'), or empty if unstated.",
-    )
-    notes: str = Field(
-        default="",
-        max_length=400,
-        description="Source Period & Caveats ONLY (exact time window, scope mismatch vs. user prompt, or source-backed caveat). STRICTLY ZERO recommendations or advice.",
-    )
-    evidence_quote: str = Field(
-        default="",
-        max_length=320,
-        description="Short verbatim snippet copied directly from the assigned source_id text.",
-    )
-    source_id: int = Field(
-        ...,
-        ge=1,
-        description="Exact integer ID [1..K] of the SINGLE source in NUMBERED SOURCES supporting this row.",
-    )
+    name: str = Field(..., description="Entity name.")
+    category: str = Field(..., description="Segment or therapeutic class.")
+    entity_type: StandardEntityType = Field(..., description="Strict entity type enum.")
+    matches_requested_entity: bool = Field(..., description="True only if entity matches REQUESTED_ENTITY_TYPE.")
+    key_details: str = Field(..., description="Qualitative insights from assigned source_id.")
+    pricing_or_metrics: str = Field(default="Not publicly listed", description="Numeric metric + period from ONE source_id, or 'Not publicly listed'.")
+    time_period: str = Field(default="", description="Exact time period stated in source, or empty.")
+    notes: str = Field(default="", description="Period or source caveat ONLY. Zero advice.")
+    evidence_quote: str = Field(default="", description="Short verbatim quote from assigned source_id.")
+    source_id: int = Field(..., description="1-based integer source ID [1..K].")
+
+    @field_validator("source_id", mode="before")
+    @classmethod
+    def _parse_source_id_defensively(cls, value: object) -> int:
+        if isinstance(value, bool):
+            raise ValueError("source_id must be an integer >= 1")
+        if isinstance(value, int):
+            if value < 1:
+                raise ValueError("source_id must be >= 1")
+            return value
+        if isinstance(value, str):
+            import re as _re
+
+            m = _re.search(r"\d+", value)
+            if m:
+                parsed = int(m.group(0))
+                if parsed >= 1:
+                    return parsed
+        raise ValueError("source_id must be a positive integer")
+
+    @field_validator("entity_type", mode="before")
+    @classmethod
+    def _normalize_standard_entity_type(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = " ".join(value.strip().split())
+        mapped = _STANDARD_ENTITY_CANON_MAP.get(cleaned.lower())
+        return mapped if mapped is not None else cleaned
+
+    @field_validator("name", mode="after")
+    @classmethod
+    def _clamp_name(cls, v: str) -> str:
+        c = v.strip()[:160]
+        if not c:
+            raise ValueError("name must be non-empty")
+        return c
+
+    @field_validator("category", mode="after")
+    @classmethod
+    def _clamp_category(cls, v: str) -> str:
+        return v.strip()[:120] or "General"
+
+    @field_validator("key_details", mode="after")
+    @classmethod
+    def _clamp_details(cls, v: str) -> str:
+        return v.strip()[:500] or "Mentioned in retrieved source"
+
+    @field_validator("pricing_or_metrics", mode="after")
+    @classmethod
+    def _clamp_metrics(cls, v: str) -> str:
+        return v.strip()[:250] or "Not publicly listed"
+
+    @field_validator("time_period", mode="after")
+    @classmethod
+    def _clamp_period(cls, v: str) -> str:
+        return v.strip()[:80]
+
+    @field_validator("notes", mode="after")
+    @classmethod
+    def _clamp_notes(cls, v: str) -> str:
+        return v.strip()[:400]
+
+    @field_validator("evidence_quote", mode="after")
+    @classmethod
+    def _clamp_quote(cls, v: str) -> str:
+        return v.strip()[:320]
 
 
 class StandardExtractedReport(BaseModel):
-    """Strict Normal Search LLM structured report schema using `source_id` and `StandardEntityType`."""
+    """Lean Gemini-safe structured report schema using `source_id` and `StandardEntityType`."""
 
-    title: str = Field(..., min_length=3, max_length=140)
-    executive_summary: str = Field(..., min_length=10, max_length=800)
-    entity_level: StandardEntityType = Field(
-        ...,
-        description="Primary entity type matching the user's request.",
-    )
-    data_limitation_notice: str | None = Field(default=None, max_length=600)
-    items: list[StandardExtractedItem] = Field(default_factory=list, min_length=0, max_length=25)
+    title: str = Field(..., description="Short report title.")
+    executive_summary: str = Field(..., description="2-3 sentence summary.")
+    entity_level: StandardEntityType = Field(..., description="Primary entity type.")
+    data_limitation_notice: str | None = Field(default=None, description="Optional paywall notice.")
+    items: list[StandardExtractedItem] = Field(default_factory=list, description="Verified rows.")
+
+    @field_validator("entity_level", mode="before")
+    @classmethod
+    def _normalize_standard_entity_level(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = " ".join(value.strip().split())
+        mapped = _STANDARD_ENTITY_CANON_MAP.get(cleaned.lower())
+        return mapped if mapped is not None else cleaned
+
+    @field_validator("title", mode="after")
+    @classmethod
+    def _clamp_title(cls, v: str) -> str:
+        return v.strip()[:140] or "Market Research Report"
+
+    @field_validator("executive_summary", mode="after")
+    @classmethod
+    def _clamp_summary(cls, v: str) -> str:
+        return v.strip()[:800] or "Verified market research findings."
+
+    @field_validator("items", mode="after")
+    @classmethod
+    def _clamp_items(cls, v: list[StandardExtractedItem]) -> list[StandardExtractedItem]:
+        return v[:25]
 
 
 class ExtractedResearchItem(BaseModel):
@@ -328,13 +416,19 @@ class FlaggedRow(BaseModel):
 
 
 class RunAudit(BaseModel):
-    """Transparent audit trail of executed search queries, pages read, providers used, and dropped/flagged rows."""
+    """Transparent stage-by-stage audit trail of retrieval, extraction, filtering, and errors."""
 
     queries_executed: list[str] = Field(default_factory=list)
     pages_fetched_count: int = 0
     pages_fetched: list[str] = Field(default_factory=list)
     dropped_or_flagged_count: int = 0
     providers_used: list[str] = Field(default_factory=list)
+    provider_counts: dict[str, int] = Field(default_factory=dict)
+    merged_sources_count: int = 0
+    raw_rows_count: int = 0
+    filtered_rows_count: int = 0
+    drop_reasons: dict[str, int] = Field(default_factory=dict)
+    errors: list[str] = Field(default_factory=list)
 
 
 def compute_row_confidence(

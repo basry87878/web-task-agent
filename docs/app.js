@@ -129,8 +129,9 @@ const API_BASE = "https://web-task-agent.onrender.com";
   }
 
   function isSafeHttpUrl(url) {
+    if (typeof url !== "string" || !url.trim()) return false;
     try {
-      const parsed = new URL(url);
+      const parsed = new URL(url.trim());
       return parsed.protocol === "http:" || parsed.protocol === "https:";
     } catch {
       return false;
@@ -282,17 +283,23 @@ const API_BASE = "https://web-task-agent.onrender.com";
 
   function renderRunAudit(drawerEl, metaEl, bodyEl, audit) {
     if (!drawerEl || !metaEl || !bodyEl) return;
-    if (!audit) {
+    if (!audit || typeof audit !== "object") {
       drawerEl.classList.add("hidden");
       return;
     }
     const queries = Array.isArray(audit.queries_executed) ? audit.queries_executed : [];
     const pages = Array.isArray(audit.pages_fetched) ? audit.pages_fetched : [];
     const providers = Array.isArray(audit.providers_used) ? audit.providers_used : [];
+    const providerCounts = audit.provider_counts && typeof audit.provider_counts === "object" ? audit.provider_counts : {};
+    const dropReasons = audit.drop_reasons && typeof audit.drop_reasons === "object" ? audit.drop_reasons : {};
+    const errors = Array.isArray(audit.errors) ? audit.errors : [];
     const pagesCount = typeof audit.pages_fetched_count === "number" ? audit.pages_fetched_count : pages.length;
     const droppedFlagged = Number(audit.dropped_or_flagged_count || 0);
+    const mergedCount = Number(audit.merged_sources_count || pagesCount || 0);
+    const rawRows = Number(audit.raw_rows_count || 0);
+    const filteredRows = Number(audit.filtered_rows_count || 0);
 
-    if (!queries.length && !pagesCount && !droppedFlagged && !providers.length) {
+    if (!queries.length && !pagesCount && !droppedFlagged && !providers.length && !errors.length) {
       drawerEl.classList.add("hidden");
       return;
     }
@@ -301,8 +308,22 @@ const API_BASE = "https://web-task-agent.onrender.com";
     const provTag = providers.length ? `${providers.join(" · ")} · ` : "";
     metaEl.textContent = `${provTag}${queries.length} quer${queries.length === 1 ? "y" : "ies"} · ${pagesCount} page${pagesCount === 1 ? "" : "s"} read · ${droppedFlagged} dropped/flagged`;
 
-    const providersHtml = providers.length
-      ? `<div class="audit-providers-row"><span class="audit-col-title">Active Providers:</span> ${providers.map((p) => `<span class="provider-chip active">${escapeHtml(p)}</span>`).join(" ")}</div>`
+    const provEntries = Object.entries(providerCounts);
+    const providersHtml = (providers.length || provEntries.length)
+      ? `<div class="audit-providers-row"><span class="audit-col-title">Active Providers:</span> ${
+          provEntries.length
+            ? provEntries.map(([name, cnt]) => `<span class="provider-chip active">${escapeHtml(name)}: ${Number(cnt || 0)}</span>`).join(" ")
+            : providers.map((p) => `<span class="provider-chip active">${escapeHtml(p)}</span>`).join(" ")
+        }${rawRows > 0 ? ` <span class="provider-chip">Extracted: ${rawRows} → Kept: ${filteredRows}</span>` : ""}${mergedCount > 0 ? ` <span class="provider-chip">Merged Sources: ${mergedCount}</span>` : ""}</div>`
+      : "";
+
+    const dropEntries = Object.entries(dropReasons).filter(([, v]) => Number(v) > 0);
+    const dropsHtml = dropEntries.length
+      ? `<div class="audit-providers-row"><span class="audit-col-title">Filter Reasons:</span> ${dropEntries.map(([k, v]) => `<span class="provider-chip">${escapeHtml(k)}: ${Number(v)}</span>`).join(" ")}</div>`
+      : "";
+
+    const errorsHtml = errors.length
+      ? `<div class="audit-providers-row"><span class="audit-col-title">Degraded / Failover Notes:</span> ${errors.map((e) => `<code>${escapeHtml(e)}</code>`).join(" ")}</div>`
       : "";
 
     const queriesHtml = queries.length
@@ -322,6 +343,8 @@ const API_BASE = "https://web-task-agent.onrender.com";
 
     bodyEl.innerHTML = `
       ${providersHtml}
+      ${dropsHtml}
+      ${errorsHtml}
       <div class="audit-grid">
         <div class="audit-col">
           <div class="audit-col-title">Queries Executed (${queries.length})</div>
@@ -349,13 +372,14 @@ const API_BASE = "https://web-task-agent.onrender.com";
     }
 
     resultsSection.classList.remove("hidden");
-    reportTitleEl.textContent = report.title;
-    reportSummaryEl.textContent = report.executive_summary;
-    metricRowsEl.textContent = String(report.rows.length);
-    metricUrlsEl.textContent = String(report.verified_url_count);
+    const safeRows = Array.isArray(report.rows) ? report.rows : [];
+    reportTitleEl.textContent = report.title || "Market Research Report";
+    reportSummaryEl.textContent = report.executive_summary || "";
+    metricRowsEl.textContent = String(safeRows.length);
+    metricUrlsEl.textContent = String(report.verified_url_count ?? 0);
     metricModelEl.textContent = report.model_used || "—";
     metricTimeEl.textContent =
-      report.cached ? `${Number(report.duration_sec).toFixed(1)}s (cached)` : `${Number(report.duration_sec).toFixed(1)}s`;
+      report.cached ? `${Number(report.duration_sec || 0).toFixed(1)}s (cached)` : `${Number(report.duration_sec || 0).toFixed(1)}s`;
 
     if (dataLimitationBanner) {
       if (report.data_limitation_notice) {

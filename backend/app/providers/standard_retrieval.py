@@ -31,14 +31,16 @@ from app.config import (
 from app.guardrails import (
     build_bilingual_arabic_queries,
     contains_arabic,
-    filter_deep_article_urls,
+    extract_query_terms,
+    is_root_or_archive_url,
     is_safe_http_url,
     redact_secrets,
+    score_search_hit_relevance,
 )
 
 logger = logging.getLogger("jobtruth.standard_retrieval")
 
-MAX_SOURCE_TEXT_CHARS = 4000
+MAX_SOURCE_TEXT_CHARS = 3200
 _TRACKING_PARAM_PREFIXES = ("utm_", "fbclid", "gclid", "mc_cid", "mc_eid", "ref")
 
 
@@ -57,9 +59,11 @@ class StandardRetrievalResult:
     source_id_map: dict[int, str] = field(default_factory=dict)
     source_text_map: dict[int, str] = field(default_factory=dict)
     providers_used: list[str] = field(default_factory=list)
+    provider_counts: dict[str, int] = field(default_factory=dict)
     queries_executed: list[str] = field(default_factory=list)
     pages_fetched: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 def normalize_dedup_url(url: str) -> str:
@@ -85,15 +89,25 @@ async def _fetch_tavily_one(
     max_results: int = 6,
 ) -> list[StandardSource]:
     def _call() -> dict:
-        return tavily_client.search(
-            query=query,
-            max_results=max_results,
-            search_depth="advanced",
-            include_raw_content="markdown",
-            timeout=timeout,
-        )
+        try:
+            return tavily_client.search(
+                query=query,
+                max_results=max_results,
+                search_depth="advanced",
+                include_raw_content="markdown",
+                timeout=timeout,
+            )
+        except (TypeError, ValueError):
+            # Fallback for older tavily-python SDK versions expecting bool include_raw_content=True
+            return tavily_client.search(
+                query=query,
+                max_results=max_results,
+                search_depth="advanced",
+                include_raw_content=True,
+                timeout=timeout,
+            )
 
-    resp = await asyncio.wait_for(asyncio.to_thread(_call), timeout=timeout + 1.5)
+    resp = await asyncio.wait_for(asyncio.to_thread(_call), timeout=timeout + 2.0)
     raw_results = resp.get("results", []) if isinstance(resp, dict) else []
     sources: list[StandardSource] = []
     for item in raw_results:
@@ -216,12 +230,14 @@ async def _fetch_jina_search(
 def merge_and_index_sources(
     raw_sources: list[StandardSource],
     *,
-    max_sources: int = 18,
+    prompt: str = "",
+    max_sources: int = 12,
 ) -> tuple[list[StandardSource], dict[int, str], dict[int, str]]:
     """
     Deduplicate sources across providers by normalized URL (keeping richer/longer content),
-    drop root homepages & archive/category pages whenever deep article URLs exist,
-    and assign sequential integer IDs [1..K].
+    filter out root homepages & archive/category pages ONLY when at least 2 deep article URLs
+    remain (never wiping the source pool), rank by query relevance + richness, and assign
+    sequential 1-based integer IDs [1..K].
     """
     deduped: dict[str, StandardSource] = {}
     for src in raw_sources:
@@ -238,11 +254,24 @@ def merge_and_index_sources(
             )
 
     merged_list = list(deduped.values())
-    # Filter out root homepages and archive/category/tag listing pages whenever deep article URLs exist
-    deep_only = filter_deep_article_urls(merged_list)
-    # Sort richer pages slightly ahead while keeping provider diversity
-    deep_only.sort(key=lambda s: len(s.text), reverse=True)
-    selected = deep_only[:max_sources]
+    # Only strip homepages/archive URLs when at least 2 deep article URLs remain (prevents wiping pool)
+    deep_candidates = [s for s in merged_list if not is_root_or_archive_url(s.url)]
+    working = deep_candidates if len(deep_candidates) >= 2 else merged_list
+
+    # Rank by query-term relevance first, then content richness, so Arabic Top-10 pages rank at the top
+    q_terms = extract_query_terms(prompt) if prompt else set()
+    if q_terms:
+        working.sort(
+            key=lambda s: (
+                score_search_hit_relevance(q_terms, title=s.title, snippet=s.text[:500], text=s.text, url=s.url)[0],
+                min(len(s.text), MAX_SOURCE_TEXT_CHARS) / MAX_SOURCE_TEXT_CHARS,
+            ),
+            reverse=True,
+        )
+    else:
+        working.sort(key=lambda s: len(s.text), reverse=True)
+
+    selected = working[:max_sources]
 
     source_id_map: dict[int, str] = {}
     source_text_map: dict[int, str] = {}
@@ -350,18 +379,26 @@ async def retrieve_standard_sources_async(
         )
 
         collected: list[StandardSource] = []
+        provider_counts: dict[str, int] = {}
+        errors: list[str] = []
         for (provider_name, _q, _), outcome in zip(tasks, raw_outcomes):
+            provider_counts.setdefault(provider_name, 0)
             if isinstance(outcome, BaseException):
-                msg = f"{provider_name} retrieval degraded: {redact_secrets(type(outcome).__name__)}"
-                logger.warning("%s: %s", msg, redact_secrets(str(outcome)))
-                warnings.append(msg)
+                err_msg = f"{provider_name}: {redact_secrets(type(outcome).__name__)}({redact_secrets(str(outcome))[:140]})"
+                logger.warning("Retrieval degraded — %s", err_msg)
+                warnings.append(err_msg)
+                errors.append(err_msg)
                 continue
             if outcome:
+                provider_counts[provider_name] = provider_counts.get(provider_name, 0) + len(outcome)
                 if provider_name not in providers_used:
                     providers_used.append(provider_name)
                 collected.extend(outcome)
 
-        indexed_sources, source_id_map, source_text_map = merge_and_index_sources(collected)
+        indexed_sources, source_id_map, source_text_map = merge_and_index_sources(
+            collected,
+            prompt=cleaned_prompt,
+        )
         pages_fetched = [s.url for s in indexed_sources]
 
         return StandardRetrievalResult(
@@ -369,9 +406,11 @@ async def retrieve_standard_sources_async(
             source_id_map=source_id_map,
             source_text_map=source_text_map,
             providers_used=providers_used,
+            provider_counts=provider_counts,
             queries_executed=list(dict.fromkeys(queries_executed)),
             pages_fetched=pages_fetched,
             warnings=warnings,
+            errors=errors,
         )
     finally:
         if owns_client:

@@ -313,23 +313,10 @@ def _build_llm(
             "timeout": LLM_REQUEST_TIMEOUT_SECONDS,
             "max_retries": LLM_MAX_RETRIES,
         }
-        if is_gemini_3:
-            # Gemini 3.x: avoid deprecated sampling overrides and prefer minimal/low thinking for fast latency
-            try:
-                from google.genai import types as genai_types
-
-                if hasattr(genai_types, "ThinkingConfig") and "thinking_level" in getattr(
-                    genai_types.ThinkingConfig, "model_fields", {}
-                ):
-                    kwargs["thinking_config"] = genai_types.ThinkingConfig(thinking_level="LOW")
-            except Exception:
-                pass
-            try:
-                return ChatGoogleGenerativeAI(**kwargs)
-            except Exception:
-                kwargs.pop("thinking_config", None)
-                return ChatGoogleGenerativeAI(**kwargs)
-        kwargs["temperature"] = 0
+        # For Gemini 3.x (e.g., gemini-3.8-flash), omit thinking_level & deprecated temperature/top_p/top_k
+        # so the call stays fast and never hits unsupported thinking_level or deadline errors.
+        if not is_gemini_3:
+            kwargs["temperature"] = 0
         return ChatGoogleGenerativeAI(**kwargs)
     if provider == "groq":
         return ChatGroq(
@@ -454,34 +441,39 @@ def postprocess_standard_report(
     requested_period: str | None,
     requested_n: int | None,
     strict_source_id: bool = True,
+    drop_reasons_out: dict[str, int] | None = None,
 ) -> tuple[ResearchReport, list[FlaggedRow], int]:
     """
     Normal-Search-specific deterministic post-processor (does NOT alter Deep Research):
       1. Strict `source_id -> exact_url` mapping (NO domain-level homepage fallback!).
-         If a row lacks a valid deep `source_id`: drop it if ungrounded; if grounded, set
-         `source_url = None` and `confidence = "Low"`.
-      2. Strict `entity_type` enum + `matches_requested_entity` filtering: drops off-type rows
-         (e.g., Distributor, Company, Market Total on a drug_product query) and surfaces dropped
-         macro-market totals concisely in `executive_summary`.
-      3. Numeric metric guard: for sales/ranking/growth/pricing queries, overwrites zero-digit
-         qualitative filler with "Not publicly listed" and caps `confidence = "Low"`. Also blocks
-         retail pharmacy box prices on sales/best-selling queries and rejects >300-char bleed numbers.
-      4. Scrubs generic English/Arabic advisory filler from `Notes` -> "—" unless a verified period
-         or caveat exists.
-      5. Computes deterministic High/Medium/Low confidence, sorts High > Medium > Low (numeric metric
-         first), and trims strictly to `rows[:N]` without padding.
+      2. Strict `entity_type` enum + `matches_requested_entity` filtering.
+      3. Numeric metric guard + retail box-price blocker + 300-char proximity check.
+      4. Scrubs generic English/Arabic advisory filler from `Notes` -> "—".
+      5. Deterministic High/Medium/Low confidence, sorted & trimmed to `rows[:N]`.
+      6. Safety valve: if strict filtering drops 100% of extracted rows while raw extracted
+         rows > 0, retains top grounded rows downgraded to `confidence = "Low"` and records
+         drop reasons in `drop_reasons_out` instead of returning an empty table.
     """
     expects_numeric = bool(prompt and query_expects_numeric_metrics(prompt))
     verified_items: list[ResearchItem] = []
     item_flags: list[list[str]] = []
     seen_entities: dict[str, list[str]] = {}
     dropped_macro_facts: list[str] = []
+    safety_valve_candidates: list[tuple[ResearchItem, str]] = []
+    drop_reasons: dict[str, int] = drop_reasons_out if drop_reasons_out is not None else {}
     unverified_dropped = 0
+
+    def _record_drop(reason_key: str) -> None:
+        nonlocal unverified_dropped
+        unverified_dropped += 1
+        drop_reasons[reason_key] = drop_reasons.get(reason_key, 0) + 1
+
+    all_corpus_joined = "\n".join(source_text_map.values()) if source_text_map else "\n".join(url_content_map.values())
 
     for item in report.items:
         # 1. Negative exclusions
         if exclusions and matches_excluded_entity(item.name, exclusions):
-            unverified_dropped += 1
+            _record_drop("excluded_entity")
             continue
 
         # Resolve single source URL preview for off-type URL check
@@ -492,7 +484,6 @@ def postprocess_standard_report(
 
         # 2. Strict `entity_type` enum & `matches_requested_entity` filter
         if not item.matches_requested_entity:
-            unverified_dropped += 1
             _, drop_kind = entity_type_matches_requested_standard(
                 item.entity_type,
                 requested_entity_type,
@@ -500,8 +491,11 @@ def postprocess_standard_report(
                 category=item.category,
                 source_url=url_preview,
             )
+            _record_drop(drop_kind or "matches_requested_false")
             if drop_kind == "macro_market_total" and item.pricing_or_metrics and not is_sparse_metric(item.pricing_or_metrics):
                 dropped_macro_facts.append(f"{item.name}: {item.pricing_or_metrics}")
+            elif drop_kind != "macro_market_total" and all_corpus_joined and entity_grounded_in_text(item.name, all_corpus_joined):
+                safety_valve_candidates.append((item, "matches_requested_false"))
             continue
 
         et_ok, drop_kind = entity_type_matches_requested_standard(
@@ -512,9 +506,11 @@ def postprocess_standard_report(
             source_url=url_preview,
         )
         if not et_ok:
-            unverified_dropped += 1
+            _record_drop(drop_kind or "off_type_entity")
             if drop_kind == "macro_market_total" and item.pricing_or_metrics and not is_sparse_metric(item.pricing_or_metrics):
                 dropped_macro_facts.append(f"{item.name}: {item.pricing_or_metrics}")
+            elif drop_kind != "macro_market_total" and all_corpus_joined and entity_grounded_in_text(item.name, all_corpus_joined):
+                safety_valve_candidates.append((item, "entity_type_mismatch"))
             continue
 
         # 3. Strict `source_id -> exact_url` mapping (ZERO domain-level homepage fallback!)
@@ -532,17 +528,19 @@ def postprocess_standard_report(
 
             if mapped_url and is_safe_http_url(mapped_url) and not is_root_or_archive_url(mapped_url):
                 if mapped_text and not entity_grounded_in_text(item.name, mapped_text):
-                    unverified_dropped += 1
+                    # Check if grounded in another retrieved source before hard-dropping (for safety valve)
+                    if all_corpus_joined and entity_grounded_in_text(item.name, all_corpus_joined):
+                        safety_valve_candidates.append((item, "source_id_grounding_mismatch"))
+                    _record_drop("ungrounded_in_assigned_source")
                     continue
                 resolved_url = mapped_url
                 cited_corpus = mapped_text
                 source_status = "verified_deep_url"
             else:
                 # Never attach a root homepage or domain-fallback link!
-                # Drop completely if ungrounded; if partially grounded in retrieved text, set source_url=None & Low.
-                all_corpus = mapped_text or "\n".join(source_text_map.values())
+                all_corpus = mapped_text or all_corpus_joined
                 if not entity_grounded_in_text(item.name, all_corpus):
-                    unverified_dropped += 1
+                    _record_drop("invalid_or_root_source_ungrounded")
                     continue
                 resolved_url = None
                 cited_corpus = mapped_text
@@ -550,18 +548,17 @@ def postprocess_standard_report(
                 cap_low = True
                 reasons.append("Unverified or root-domain source — deep article URL not found")
         else:
-            # Backwards-compatible path only for legacy mock tests returning ResearchReport without source_id
             raw_u = str(item.source_url) if item.source_url else ""
             norm_u = normalize_url(raw_u) if raw_u else ""
             if norm_u and norm_u in verified_url_map and not is_root_or_archive_url(verified_url_map[norm_u]):
                 cited_corpus = url_content_map.get(norm_u, "")
                 if cited_corpus and not entity_grounded_in_text(item.name, cited_corpus):
-                    unverified_dropped += 1
+                    _record_drop("ungrounded_in_assigned_source")
                     continue
                 resolved_url = verified_url_map[norm_u]
                 source_status = "verified_deep_url"
             else:
-                unverified_dropped += 1
+                _record_drop("invalid_or_root_source")
                 continue
 
         # 4. Numeric metric guard & retail box-price blocker
@@ -658,7 +655,6 @@ def postprocess_standard_report(
             if not any("not found" in r.lower() or "rejected" in r.lower() or "excluded" in r.lower() for r in reasons):
                 reasons.append("Metrics not found in retrieved sources")
 
-        # Keep exact enum entity_type (never fallback to "Entity")
         clean_et = item.entity_type if item.entity_type and item.entity_type != "Entity" else format_entity_type_label(requested_entity_type)
 
         verified_items.append(
@@ -675,6 +671,39 @@ def postprocess_standard_report(
             )
         )
         item_flags.append(reasons)
+
+    # Safety valve: if strict filtering dropped 100% of extracted rows while grounded candidates exist,
+    # retain the top grounded rows downgraded to Low confidence instead of returning an empty table.
+    if not verified_items and safety_valve_candidates:
+        drop_reasons["safety_valve_retained"] = 0
+        valve_limit = requested_n if (requested_n and requested_n > 0) else 5
+        for cand_item, valve_reason in safety_valve_candidates[:valve_limit]:
+            # Find any deep source containing this entity
+            matched_url: str | None = None
+            matched_text = ""
+            for sid, stext in source_text_map.items():
+                surl = source_id_map.get(sid, "")
+                if surl and not is_root_or_archive_url(surl) and entity_grounded_in_text(cand_item.name, stext):
+                    matched_url = surl
+                    matched_text = stext
+                    break
+            quote = extract_best_evidence_snippet(cand_item.name, matched_text) if matched_text else ""
+            caveat = f"Retained via safety valve ({valve_reason})"
+            verified_items.append(
+                cand_item.model_copy(
+                    update={
+                        "entity_type": cand_item.entity_type if cand_item.entity_type != "Entity" else format_entity_type_label(requested_entity_type),
+                        "pricing_or_metrics": "Not publicly listed",
+                        "notes": sanitize_source_notes(cand_item.notes, scope_caveat=caveat),
+                        "confidence": "Low",
+                        "evidence_quote": quote[:320],
+                        "source_status": "verified_deep_url" if matched_url else "unverified_or_root",
+                        "source_url": matched_url,
+                    }
+                )
+            )
+            item_flags.append([caveat])
+            drop_reasons["safety_valve_retained"] += 1
 
     summary_text = report.executive_summary
     if dropped_macro_facts:
@@ -1189,7 +1218,8 @@ def run_research(
                 try:
                     candidate_report = base_llm.with_structured_output(StandardExtractedReport).invoke(messages)
                 except Exception as struct_exc:
-                    if provider == "groq" and not _is_retryable_model_error(struct_exc):
+                    if not _is_retryable_model_error(struct_exc):
+                        # Fallback to JSON-mode extraction on schema-constraint / 400 errors before failing over
                         schema_json = json.dumps(StandardExtractedReport.model_json_schema(), ensure_ascii=False)
                         json_mode_messages = [
                             SystemMessage(
@@ -1261,6 +1291,8 @@ def run_research(
             max_retries=3,
         )
 
+    raw_rows_count = len(structured_report.items)
+    drop_reasons: dict[str, int] = {}
     has_item_source_ids = any(it.source_id is not None for it in structured_report.items)
     cleaned_report, flagged_rows, unverified_dropped = postprocess_standard_report(
         structured_report,
@@ -1275,6 +1307,7 @@ def run_research(
         requested_period=requested_period,
         requested_n=requested_n,
         strict_source_id=(used_source_id_schema or has_item_source_ids),
+        drop_reasons_out=drop_reasons,
     )
 
     if data_limitation_notice and not cleaned_report.data_limitation_notice:
@@ -1286,12 +1319,19 @@ def run_research(
     filename = make_safe_filename(cleaned_report.title, ext="xlsx")
     final_model_used = format_model_display(structuring_model_used)
     duration_sec = round(time.perf_counter() - t_run_start, 2)
+    audit_errors = [redact_secrets(e) for e in (*retrieval.errors, *stage2_errors)]
     run_audit = RunAudit(
         queries_executed=list(dict.fromkeys(queries_executed)),
         pages_fetched_count=len(pages_fetched),
         pages_fetched=list(pages_fetched),
         dropped_or_flagged_count=unverified_dropped + len(flagged_rows),
         providers_used=providers_used,
+        provider_counts=dict(retrieval.provider_counts),
+        merged_sources_count=len(retrieval.sources),
+        raw_rows_count=raw_rows_count,
+        filtered_rows_count=len(rows),
+        drop_reasons=drop_reasons,
+        errors=audit_errors[:10],
     )
 
     outcome = ResearchOutcome(

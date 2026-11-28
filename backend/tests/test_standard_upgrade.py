@@ -48,6 +48,8 @@ import app.main as main_mod
 import app.providers.standard_retrieval as std_ret
 from app.schemas import (
     REPORT_COLUMNS,
+    ResearchItem,
+    ResearchReport,
     StandardExtractedItem,
     StandardExtractedReport,
 )
@@ -447,6 +449,90 @@ class TestStandardSearchUpgrade(unittest.TestCase):
         self.assertIn("sparse-handoff-banner", html)
         self.assertIn("providers_used", js)
         self.assertIn("Fast Search found", js)
+        self.assertIn("drop_reasons", js)
+        self.assertIn("provider_counts", js)
+
+    # -----------------------------------------------------------------------
+    # 8. Gemini Schema FSA Safety, Defensive Parsing, Safety Valve & RunAudit
+    # -----------------------------------------------------------------------
+    def test_gemini_schema_no_length_bounds_defensive_parsing_and_safety_valve(self) -> None:
+        # 1. Verify StandardExtractedReport JSON schema has ZERO maxLength/minLength/minimum/maximum
+        #    (prevents Gemini 400 "too many states for serving" FSA compiler crashes)
+        def _find_forbidden_keys(node, found=None):
+            if found is None:
+                found = []
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k in ("maxLength", "minLength", "minimum", "maximum", "maxItems", "minItems"):
+                        found.append(k)
+                    _find_forbidden_keys(v, found)
+            elif isinstance(node, list):
+                for item in node:
+                    _find_forbidden_keys(item, found)
+            return found
+
+        schema = StandardExtractedReport.model_json_schema()
+        self.assertEqual(
+            _find_forbidden_keys(schema),
+            [],
+            "StandardExtractedReport JSON schema must not include length/range bounds that trigger Gemini 400 FSA errors",
+        )
+
+        # 2. Defensive source_id parsing ("1", "[2]", "Source 3") and case-insensitive entity_type
+        item = StandardExtractedItem(
+            name="Mounjaro",
+            category="Diabetes / Weight Loss",
+            entity_type="drug / product",  # type: ignore[arg-type]
+            matches_requested_entity=True,
+            key_details="Top-selling injectable therapy.",
+            pricing_or_metrics="621M EGP (Sep 2026)",
+            source_id="[2]",  # type: ignore[arg-type]
+        )
+        self.assertEqual(item.entity_type, "Drug / Product")
+        self.assertEqual(item.source_id, 2)
+
+        # 3. Safety valve: when strict entity filter would drop 100% of grounded items,
+        #    retain top grounded candidates at Confidence="Low" instead of returning 0 rows
+        raw_report = ResearchReport(
+            title="Egypt Pharma Market",
+            executive_summary="Egypt pharma market overview summary.",
+            entity_level="Drug / Product",
+            items=[
+                ResearchItem(
+                    name="GSK Egypt",
+                    category="Pharma Company",
+                    entity_type="Company",
+                    matches_requested_entity=True,
+                    key_details="Manufacturer of Augmentin in Egypt.",
+                    pricing_or_metrics="1.2B EGP (2026)",
+                    time_period="2026",
+                    evidence_quote="GSK Egypt achieved 1.2B EGP in 2026.",
+                    source_id=1,
+                ),
+            ],
+        )
+        drop_reasons: dict[str, int] = {}
+        ar_prompt = "أكثر ١٠ أدوية مبيعا في السوق المصري"
+        cleaned_report, flagged, unverified_dropped = agent_mod.postprocess_standard_report(
+            raw_report,
+            prompt=ar_prompt,
+            source_id_map={1: "https://nabd.com/s/181334463/egypt-pharma-2026"},
+            source_text_map={1: "GSK Egypt achieved 1.2B EGP in 2026 in Egypt pharma."},
+            verified_url_map={},
+            url_content_map={},
+            exclusions=[],
+            requested_entity_type=guardrails_mod.classify_requested_entity_type(ar_prompt),
+            requested_metric_type=guardrails_mod.classify_requested_metric_type(ar_prompt),
+            requested_period=None,
+            requested_n=10,
+            strict_source_id=True,
+            drop_reasons_out=drop_reasons,
+        )
+        self.assertEqual(len(cleaned_report.items), 1, "Safety valve should retain grounded row instead of returning 0 rows")
+        self.assertEqual(cleaned_report.items[0].name, "GSK Egypt")
+        self.assertEqual(cleaned_report.items[0].confidence, "Low")
+        self.assertGreaterEqual(drop_reasons.get("safety_valve_retained", 0), 1)
+        self.assertGreaterEqual(unverified_dropped, 1)
 
 
 if __name__ == "__main__":
