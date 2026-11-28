@@ -96,6 +96,7 @@ def get_ga_api_secret() -> str | None:
 #   -> Groq qwen/qwen3.8-27b -> Groq openai/gpt-oss-120b
 PRIMARY_MODEL = _get_env("GEMINI_PRIMARY_MODEL", "gemini-4-hydrogen")
 FALLBACK_MODEL = _get_env("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+DEEP_VERIFY_MODEL = _get_env("DEEP_VERIFY_MODEL", PRIMARY_MODEL or "gemini-4-hydrogen")
 GROQ_FALLBACK_MODEL = _get_env("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b")
 GROQ_SECONDARY_FALLBACK_MODEL = _get_env("GROQ_SECONDARY_FALLBACK_MODEL", "openai/gpt-oss-120b")
 

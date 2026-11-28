@@ -46,6 +46,8 @@ const API_BASE = "https://web-task-agent.onrender.com";
     activeIndex: -1,
     isRunning: false,
     runsRemaining: DEFAULT_MAX_CUSTOM_RUNS,
+    confidenceFilter: "All",
+    sortByConfidence: false,
     deepMode: false,
     deepTargetRows: 100,
     deepJobId: null,
@@ -77,10 +79,14 @@ const API_BASE = "https://web-task-agent.onrender.com";
   const deepMetricRows = document.getElementById("deep-metric-rows");
   const deepMetricElapsed = document.getElementById("deep-metric-elapsed");
   const deepProvidersList = document.getElementById("deep-providers-list");
+  const deepLimitationBanner = document.getElementById("deep-limitation-banner");
   const deepErrorBanner = document.getElementById("deep-error-banner");
   const deepExportRow = document.getElementById("deep-export-row");
   const deepDownloadXlsxBtn = document.getElementById("deep-download-xlsx-btn");
   const deepDownloadCsvBtn = document.getElementById("deep-download-csv-btn");
+  const deepRunAuditDrawer = document.getElementById("deep-run-audit-drawer");
+  const deepAuditSummaryMeta = document.getElementById("deep-audit-summary-meta");
+  const deepRunAuditBody = document.getElementById("deep-run-audit-body");
   const deepPreviewTbody = document.getElementById("deep-preview-tbody");
   const promptAppliedBanner = document.getElementById("prompt-applied-banner");
   const statusBanner = document.getElementById("status-banner");
@@ -93,8 +99,16 @@ const API_BASE = "https://web-task-agent.onrender.com";
   const metricUrlsEl = document.getElementById("metric-urls");
   const metricModelEl = document.getElementById("metric-model");
   const metricTimeEl = document.getElementById("metric-time");
+  const dataLimitationBanner = document.getElementById("data-limitation-banner");
   const guardrailNoteEl = document.getElementById("guardrail-note");
   const flaggedBannerEl = document.getElementById("flagged-banner");
+  const runAuditDrawer = document.getElementById("run-audit-drawer");
+  const auditSummaryMeta = document.getElementById("audit-summary-meta");
+  const runAuditBody = document.getElementById("run-audit-body");
+  const resultsToolbar = document.getElementById("results-toolbar");
+  const entityLevelPill = document.getElementById("entity-level-pill");
+  const confidenceFilterPills = document.getElementById("confidence-filter-pills");
+  const confidenceSortBtn = document.getElementById("confidence-sort-btn");
   const resultsThead = document.getElementById("results-thead");
   const resultsTbody = document.getElementById("results-tbody");
   const downloadXlsxBtn = document.getElementById("download-xlsx-btn");
@@ -199,6 +213,21 @@ const API_BASE = "https://web-task-agent.onrender.com";
     });
   }
 
+  function resetConfidenceControls() {
+    state.confidenceFilter = "All";
+    state.sortByConfidence = false;
+    if (confidenceFilterPills) {
+      confidenceFilterPills.querySelectorAll(".filter-pill").forEach((p) => {
+        p.classList.toggle("active", p.getAttribute("data-conf") === "All");
+      });
+    }
+    if (confidenceSortBtn) {
+      confidenceSortBtn.classList.remove("active");
+      confidenceSortBtn.setAttribute("aria-pressed", "false");
+      confidenceSortBtn.textContent = "Sort: Default";
+    }
+  }
+
   function renderHistory() {
     if (!state.history.length) {
       historyListEl.innerHTML =
@@ -220,6 +249,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
         const idx = Number(btn.getAttribute("data-hist-idx"));
         if (!Number.isNaN(idx) && state.history[idx]) {
           state.activeIndex = idx;
+          resetConfidenceControls();
           renderHistory();
           renderActiveReport();
         }
@@ -227,7 +257,81 @@ const API_BASE = "https://web-task-agent.onrender.com";
     });
   }
 
-  function renderActiveReport() {
+  function renderConfidenceBadge(rawConf) {
+    const c = String(rawConf || "Medium").trim();
+    const norm = c.toLowerCase();
+    const cls = norm === "high" ? "conf-high" : norm === "low" ? "conf-low" : "conf-medium";
+    const label = norm === "high" ? "High" : norm === "low" ? "Low" : "Medium";
+    return `<span class="conf-badge ${cls}">${label}</span>`;
+  }
+
+  function renderEntityTypeBadge(rawType) {
+    const label = String(rawType || "Company").trim();
+    return `<span class="entity-type-badge">${escapeHtml(label)}</span>`;
+  }
+
+  function renderEvidenceQuoteCell(rawQuote) {
+    const q = String(rawQuote || "").trim();
+    if (!q) return '<span class="muted-dash">—</span>';
+    const shortQ = q.length > 140 ? q.slice(0, 139) + "…" : q;
+    return `<span class="evidence-quote-text" title="${escapeHtml(q)}">“${escapeHtml(shortQ)}”</span>`;
+  }
+
+  function renderRunAudit(drawerEl, metaEl, bodyEl, audit) {
+    if (!drawerEl || !metaEl || !bodyEl) return;
+    if (!audit) {
+      drawerEl.classList.add("hidden");
+      return;
+    }
+    const queries = Array.isArray(audit.queries_executed) ? audit.queries_executed : [];
+    const pages = Array.isArray(audit.pages_fetched) ? audit.pages_fetched : [];
+    const pagesCount = typeof audit.pages_fetched_count === "number" ? audit.pages_fetched_count : pages.length;
+    const droppedFlagged = Number(audit.dropped_or_flagged_count || 0);
+
+    if (!queries.length && !pagesCount && !droppedFlagged) {
+      drawerEl.classList.add("hidden");
+      return;
+    }
+
+    drawerEl.classList.remove("hidden");
+    metaEl.textContent = `${queries.length} quer${queries.length === 1 ? "y" : "ies"} · ${pagesCount} page${pagesCount === 1 ? "" : "s"} read · ${droppedFlagged} dropped/flagged`;
+
+    const queriesHtml = queries.length
+      ? `<ol class="audit-list">${queries.map((q) => `<li><code>${escapeHtml(q)}</code></li>`).join("")}</ol>`
+      : '<p class="audit-empty">No search queries executed.</p>';
+
+    const pagesHtml = pages.length
+      ? `<ul class="audit-list">${pages
+          .map((u) => {
+            if (isSafeHttpUrl(u)) {
+              return `<li><a class="source-link" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${escapeHtml(u)}</a></li>`;
+            }
+            return `<li>${escapeHtml(u)}</li>`;
+          })
+          .join("")}</ul>`
+      : '<p class="audit-empty">No full pages fetched.</p>';
+
+    bodyEl.innerHTML = `
+      <div class="audit-grid">
+        <div class="audit-col">
+          <div class="audit-col-title">Queries Executed (${queries.length})</div>
+          ${queriesHtml}
+        </div>
+        <div class="audit-col">
+          <div class="audit-col-title">Pages Fetched (${pagesCount})</div>
+          ${pagesHtml}
+        </div>
+      </div>`;
+  }
+
+  function confidenceRank(val) {
+    const low = String(val || "Medium").trim().toLowerCase();
+    if (low === "high") return 0;
+    if (low === "medium") return 1;
+    return 2;
+  }
+
+  function renderActiveReport(scrollIntoView = true) {
     const report = state.history[state.activeIndex];
     if (!report) {
       resultsSection.classList.add("hidden");
@@ -243,8 +347,17 @@ const API_BASE = "https://web-task-agent.onrender.com";
     metricTimeEl.textContent =
       report.cached ? `${Number(report.duration_sec).toFixed(1)}s (cached)` : `${Number(report.duration_sec).toFixed(1)}s`;
 
+    if (dataLimitationBanner) {
+      if (report.data_limitation_notice) {
+        dataLimitationBanner.textContent = `ℹ️ ${report.data_limitation_notice}`;
+        dataLimitationBanner.classList.remove("hidden");
+      } else {
+        dataLimitationBanner.classList.add("hidden");
+      }
+    }
+
     if (report.unverified_dropped > 0) {
-      guardrailNoteEl.textContent = `Guardrail note: ${report.unverified_dropped} row(s) with unverified links were filtered out automatically.`;
+      guardrailNoteEl.textContent = `Guardrail note: ${report.unverified_dropped} row(s) with unverified links or ungrounded entities were filtered out automatically.`;
       guardrailNoteEl.classList.remove("hidden");
     } else {
       guardrailNoteEl.classList.add("hidden");
@@ -256,11 +369,13 @@ const API_BASE = "https://web-task-agent.onrender.com";
     });
 
     if (flagMap.size > 0) {
-      flaggedBannerEl.textContent = `⚠️ ${flagMap.size} row(s) highlighted in amber need a quick check (e.g., pricing not publicly listed or domain-level URL match).`;
+      flaggedBannerEl.textContent = `⚠️ ${flagMap.size} row(s) highlighted in amber need a quick check (e.g., missing metrics or homepage/domain-level URL match).`;
       flaggedBannerEl.classList.remove("hidden");
     } else {
       flaggedBannerEl.classList.add("hidden");
     }
+
+    renderRunAudit(runAuditDrawer, auditSummaryMeta, runAuditBody, report.run_audit);
 
     const cols = report.columns || [
       "Name",
@@ -268,6 +383,9 @@ const API_BASE = "https://web-task-agent.onrender.com";
       "Key Details",
       "Pricing / Metrics",
       "Notes",
+      "Entity Type",
+      "Confidence",
+      "Evidence Quote",
       "Source URL",
     ];
     resultsThead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
@@ -278,10 +396,14 @@ const API_BASE = "https://web-task-agent.onrender.com";
       "Key Details": "col-details",
       "Pricing / Metrics": "col-metrics",
       Notes: "col-notes",
+      "Entity Type": "col-entity-type",
+      Confidence: "col-confidence",
+      "Evidence Quote": "col-quote",
       "Source URL": "col-url",
     };
 
     if (!report.rows.length) {
+      if (resultsToolbar) resultsToolbar.classList.add("hidden");
       resultsTbody.innerHTML = `
         <tr>
           <td colspan="${cols.length}" class="deep-preview-empty">
@@ -292,35 +414,81 @@ const API_BASE = "https://web-task-agent.onrender.com";
       downloadCsvBtn.disabled = true;
       downloadXlsxBtn.textContent = "⬇️ No rows to export";
     } else {
+      if (resultsToolbar) {
+        resultsToolbar.classList.remove("hidden");
+        if (entityLevelPill) {
+          if (report.entity_level) {
+            entityLevelPill.textContent = `Entity Level: ${report.entity_level}`;
+            entityLevelPill.classList.remove("hidden");
+          } else {
+            entityLevelPill.classList.add("hidden");
+          }
+        }
+      }
       downloadXlsxBtn.disabled = false;
       downloadCsvBtn.disabled = false;
-      resultsTbody.innerHTML = report.rows
-        .map((row, rowIdx) => {
-          const reasons = flagMap.get(rowIdx);
-          const trClass = reasons ? ' class="row-flagged"' : "";
-          const cells = cols
-            .map((col, colIdx) => {
-              const val = row[col] || "";
-              const cls = colClass[col] ? ` class="${colClass[col]}"` : "";
-              if (col === "Source URL") {
-                if (isSafeHttpUrl(val)) {
-                  return `<td${cls}><a class="source-link" href="${escapeHtml(val)}" target="_blank" rel="noopener noreferrer">Open source ↗</a></td>`;
+
+      // Apply Confidence filter & optional High -> Low sort while preserving original row index for flags
+      let indexedRows = report.rows.map((row, origIdx) => ({ row, origIdx }));
+      if (state.confidenceFilter !== "All") {
+        indexedRows = indexedRows.filter(
+          ({ row }) => String(row["Confidence"] || "Medium").toLowerCase() === state.confidenceFilter.toLowerCase()
+        );
+      }
+      if (state.sortByConfidence) {
+        indexedRows.sort((a, b) => {
+          const diff = confidenceRank(a.row["Confidence"]) - confidenceRank(b.row["Confidence"]);
+          return diff !== 0 ? diff : a.origIdx - b.origIdx;
+        });
+      }
+
+      if (!indexedRows.length) {
+        resultsTbody.innerHTML = `
+          <tr>
+            <td colspan="${cols.length}" class="deep-preview-empty">
+              No rows match the "${escapeHtml(state.confidenceFilter)}" confidence filter.
+            </td>
+          </tr>`;
+      } else {
+        resultsTbody.innerHTML = indexedRows
+          .map(({ row, origIdx }) => {
+            const reasons = flagMap.get(origIdx);
+            const trClass = reasons ? ' class="row-flagged"' : "";
+            const cells = cols
+              .map((col, colIdx) => {
+                const val = row[col] || "";
+                const cls = colClass[col] ? ` class="${colClass[col]}"` : "";
+                if (col === "Source URL") {
+                  if (isSafeHttpUrl(val)) {
+                    return `<td${cls}><a class="source-link" href="${escapeHtml(val)}" target="_blank" rel="noopener noreferrer">Open source ↗</a></td>`;
+                  }
+                  return `<td${cls}>—</td>`;
                 }
-                return `<td${cls}>—</td>`;
-              }
-              let extra = "";
-              if (colIdx === 0 && reasons && reasons.length) {
-                extra = `<div><span class="flag-pill" title="${escapeHtml(reasons.join("; "))}">Flagged: ${escapeHtml(reasons[0])}</span></div>`;
-              }
-              return `<td${cls}>${escapeHtml(val)}${extra}</td>`;
-            })
-            .join("");
-          return `<tr${trClass}>${cells}</tr>`;
-        })
-        .join("");
+                if (col === "Confidence") {
+                  return `<td${cls}>${renderConfidenceBadge(val)}</td>`;
+                }
+                if (col === "Entity Type") {
+                  return `<td${cls}>${renderEntityTypeBadge(val)}</td>`;
+                }
+                if (col === "Evidence Quote") {
+                  return `<td${cls}>${renderEvidenceQuoteCell(val)}</td>`;
+                }
+                let extra = "";
+                if (colIdx === 0 && reasons && reasons.length) {
+                  extra = `<div><span class="flag-pill" title="${escapeHtml(reasons.join("; "))}">Flagged: ${escapeHtml(reasons[0])}</span></div>`;
+                }
+                return `<td${cls}>${escapeHtml(val)}${extra}</td>`;
+              })
+              .join("");
+            return `<tr${trClass}>${cells}</tr>`;
+          })
+          .join("");
+      }
       downloadXlsxBtn.textContent = `⬇️ Download Excel Report (${report.filename || "report.xlsx"})`;
     }
-    resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (scrollIntoView) {
+      resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   }
 
   async function executeResearch({ prompt, presetId = null }) {
@@ -367,6 +535,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
 
       state.history.push(data);
       state.activeIndex = state.history.length - 1;
+      resetConfidenceControls();
       renderHistory();
       renderActiveReport();
     } catch (err) {
@@ -532,7 +701,9 @@ const API_BASE = "https://web-task-agent.onrender.com";
       running: "Planning",
       planning: "Planning",
       discovering: "Discovering",
+      reading: "Reading Pages",
       extracting: "Extracting",
+      verifying: "Verifying",
       completed: "Completed",
       stopped: "Stopped",
       error: "Error",
@@ -545,14 +716,24 @@ const API_BASE = "https://web-task-agent.onrender.com";
     state.deepLastState = jobData;
     deepPanel.classList.remove("hidden");
 
-    const allowedStatuses = new Set(["planning", "discovering", "extracting", "completed", "stopped", "error"]);
+    const allowedStatuses = new Set([
+      "planning",
+      "discovering",
+      "reading",
+      "extracting",
+      "verifying",
+      "completed",
+      "stopped",
+      "error",
+    ]);
     const rawStatus = (jobData.status || "planning").toLowerCase();
     const statusKey = allowedStatuses.has(rawStatus) ? rawStatus : "planning";
     const isTerminal = ["completed", "stopped", "error"].includes(statusKey);
 
     deepStatusText.textContent = formatDeepStatusLabel(statusKey);
     deepStatusBadge.className = `deep-status-badge status-${statusKey}${isTerminal ? "" : " is-live"}`;
-    deepJobMeta.textContent = `Wave ${jobData.wave || 0} · ${jobData.queries_completed || 0} queries completed`;
+    const levelTag = jobData.entity_level ? ` · Entity: ${jobData.entity_level}` : "";
+    deepJobMeta.textContent = `Wave ${jobData.wave || 0} · ${jobData.queries_completed || 0} queries completed${levelTag}`;
     deepPanelTitle.textContent = jobData.title || "Deep Research Engine";
 
     deepStopBtn.classList.toggle("hidden", isTerminal);
@@ -601,6 +782,15 @@ const API_BASE = "https://web-task-agent.onrender.com";
       deepProvidersList.innerHTML = '<span class="provider-chip">Multi-Engine Router</span>';
     }
 
+    if (deepLimitationBanner) {
+      if (jobData.data_limitation_notice) {
+        deepLimitationBanner.textContent = `ℹ️ ${jobData.data_limitation_notice}`;
+        deepLimitationBanner.classList.remove("hidden");
+      } else {
+        deepLimitationBanner.classList.add("hidden");
+      }
+    }
+
     if (jobData.error) {
       deepErrorBanner.textContent = jobData.error;
       deepErrorBanner.classList.remove("hidden");
@@ -614,15 +804,17 @@ const API_BASE = "https://web-task-agent.onrender.com";
       deepExportRow.classList.add("hidden");
     }
 
+    renderRunAudit(deepRunAuditDrawer, deepAuditSummaryMeta, deepRunAuditBody, jobData.run_audit);
+
     const preview = jobData.preview_rows || [];
     if (!preview.length) {
       deepPreviewTbody.innerHTML = `
         <tr>
-          <td colspan="6" class="deep-preview-empty">
+          <td colspan="9" class="deep-preview-empty">
             ${
               isTerminal
                 ? "No verified rows were extracted for this run."
-                : "Discovering unique domains & extracting verified rows…"
+                : "Discovering unique domains, reading full pages & extracting verified rows…"
             }
           </td>
         </tr>`;
@@ -642,6 +834,9 @@ const API_BASE = "https://web-task-agent.onrender.com";
               <td class="col-details">${escapeHtml(row["Key Details"] || "")}</td>
               <td class="col-metrics">${escapeHtml(row["Pricing / Metrics"] || "")}</td>
               <td class="col-notes">${escapeHtml(row["Notes"] || "")}</td>
+              <td class="col-entity-type">${renderEntityTypeBadge(row["Entity Type"])}</td>
+              <td class="col-confidence">${renderConfidenceBadge(row["Confidence"])}</td>
+              <td class="col-quote">${renderEvidenceQuoteCell(row["Evidence Quote"])}</td>
               <td class="col-url">${urlCell}</td>
             </tr>`;
         })
@@ -839,6 +1034,30 @@ const API_BASE = "https://web-task-agent.onrender.com";
       executeResearch({ prompt: promptInput.value, presetId: null });
     }
   });
+
+  if (confidenceFilterPills) {
+    confidenceFilterPills.querySelectorAll(".filter-pill").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        state.confidenceFilter = pill.getAttribute("data-conf") || "All";
+        confidenceFilterPills.querySelectorAll(".filter-pill").forEach((p) => {
+          p.classList.toggle("active", p === pill);
+        });
+        renderActiveReport(false);
+      });
+    });
+  }
+
+  if (confidenceSortBtn) {
+    confidenceSortBtn.addEventListener("click", () => {
+      state.sortByConfidence = !state.sortByConfidence;
+      confidenceSortBtn.classList.toggle("active", state.sortByConfidence);
+      confidenceSortBtn.setAttribute("aria-pressed", state.sortByConfidence ? "true" : "false");
+      confidenceSortBtn.textContent = state.sortByConfidence
+        ? "Sort: Confidence (High → Low)"
+        : "Sort: Default";
+      renderActiveReport(false);
+    });
+  }
 
   downloadXlsxBtn.addEventListener("click", () => downloadExport("xlsx"));
   downloadCsvBtn.addEventListener("click", () => downloadExport("csv"));

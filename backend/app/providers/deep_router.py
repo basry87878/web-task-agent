@@ -24,7 +24,7 @@ from app.config import (
 from app.guardrails import is_safe_http_url
 
 MIN_ENRICHED_CHARS = 350
-MAX_PAGE_TEXT_CHARS = 3000
+MAX_PAGE_TEXT_CHARS = 4500
 
 _MULTI_PART_TLDS = {
     "co.uk",
@@ -123,12 +123,17 @@ def extract_root_domain(url: str) -> str:
 
 
 def clean_html_to_text(raw_html: str, max_chars: int = MAX_PAGE_TEXT_CHARS) -> str:
-    """Strip non-content chrome (script, style, nav, footer, header) and return clean main text."""
+    """Strip non-content chrome (script, style, nav, footer, header) and prefer main/article text."""
     if not raw_html or not isinstance(raw_html, str):
         return ""
     soup = BeautifulSoup(raw_html, "html.parser")
-    for tag in soup(["script", "style", "nav", "footer", "header", "noscript", "svg", "aside"]):
+    for tag in soup(["script", "style", "nav", "footer", "header", "noscript", "svg", "aside", "form"]):
         tag.decompose()
+    main_node = soup.find("article") or soup.find("main")
+    if main_node is not None:
+        main_text = re.sub(r"\s+", " ", main_node.get_text(separator=" ", strip=True)).strip()
+        if len(main_text) >= MIN_ENRICHED_CHARS:
+            return main_text[:max_chars]
     text = soup.get_text(separator=" ", strip=True)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:max_chars]
@@ -197,6 +202,8 @@ class DeepRouter:
 
         self.exhausted: set[str] = set()
         self.used: set[str] = set()
+        self.fetched_pages: list[str] = []
+        self._fetched_set: set[str] = set()
         self._rr_index = 0
         self._rr_lock = asyncio.Lock()
         self._rate_hits: dict[str, int] = {}
@@ -519,24 +526,94 @@ class DeepRouter:
     # 3-Tier Content Enrichment Waterfall
     # -----------------------------------------------------------------------
 
+    def _record_fetched_page(self, url: str) -> None:
+        clean = (url or "").strip()
+        if clean and clean not in self._fetched_set and is_safe_http_url(clean):
+            self._fetched_set.add(clean)
+            self.fetched_pages.append(clean)
+
+    async def search_targeted_retry(self, query: str) -> list[DiscoveryHit]:
+        """
+        Run a targeted single-entity retry search WITHOUT filtering out already-seen domains,
+        so domain-level fallbacks can locate specific deep pages on that domain.
+        """
+        cleaned_query = (query or "").strip()
+        if not cleaned_query:
+            return []
+        candidates = await self._next_provider_candidates()
+        for provider in candidates:
+            if provider in self.exhausted:
+                continue
+            try:
+                raw_hits = await self._dispatch_search(provider, cleaned_query)
+                self.used.add(provider)
+                self._rate_hits[provider] = 0
+                safe_hits: list[DiscoveryHit] = []
+                for hit in raw_hits:
+                    if not is_safe_http_url(hit.url):
+                        continue
+                    hit.root_domain = hit.root_domain or extract_root_domain(hit.url)
+                    if hit.provider == "exa" and len((hit.text or "").strip()) >= MIN_ENRICHED_CHARS:
+                        self._record_fetched_page(hit.url)
+                    safe_hits.append(hit)
+                return safe_hits
+            except ProviderExhaustedError:
+                self.exhausted.add(provider)
+                continue
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code if exc.response is not None else 0
+                if code in _HARD_EXHAUST_CODES:
+                    self.exhausted.add(provider)
+                elif code == 429:
+                    self._rate_hits[provider] = self._rate_hits.get(provider, 0) + 1
+                    if self._rate_hits[provider] >= 2:
+                        self.exhausted.add(provider)
+                continue
+            except Exception:
+                continue
+        return []
+
     async def enrich_hits(
         self,
         hits: list[DiscoveryHit],
         *,
         max_apify_batch: int = 5,
+        force_top_n: int = 12,
     ) -> list[DiscoveryHit]:
         """
-        Enrich only hits whose existing text lacks depth (< 350 chars).
-          Tier 1: Free direct httpx + BeautifulSoup (0 credits burned if >= 350 chars)
-          Tier 2: Scrapfly JS/ASP scrape (Semaphore(2))
-          Tier 3: Apify batch website-content-crawler for remaining empty high-priority URLs
+        Full-page extraction waterfall for Deep Research:
+          - Always fetches clean main text for the top `force_top_n` candidate URLs (not just short snippets)
+            unless full page content was already extracted (e.g., via Exa full text >= 800 chars).
+          - Tier 1: Free direct httpx + BeautifulSoup (0 credits burned)
+          - Tier 2: Scrapfly JS/ASP scrape (Semaphore(2))
+          - Tier 3: Apify batch website-content-crawler for remaining thin high-priority URLs
         """
-        needs_enrich = [
+        eligible = [
             h
             for h in hits
-            if len((h.text or "").strip()) < MIN_ENRICHED_CHARS
-            and not h.url.lower().split("?")[0].endswith(_SKIP_EXTENSIONS)
+            if not h.url.lower().split("?")[0].endswith(_SKIP_EXTENSIONS)
         ]
+        # Record Exa hits that already brought full text
+        for h in eligible:
+            if h.provider == "exa" and len((h.text or "").strip()) >= 800:
+                self._record_fetched_page(h.url)
+
+        top_candidates = eligible[:force_top_n]
+        needs_enrich: list[DiscoveryHit] = []
+        seen_urls: set[str] = set()
+        for h in top_candidates:
+            already_full = (h.provider == "exa" and len((h.text or "").strip()) >= 800) or (
+                h.url in self._fetched_set
+            )
+            if not already_full and h.url not in seen_urls:
+                seen_urls.add(h.url)
+                needs_enrich.append(h)
+
+        for h in eligible[force_top_n:]:
+            if len((h.text or "").strip()) < MIN_ENRICHED_CHARS and h.url not in seen_urls:
+                seen_urls.add(h.url)
+                needs_enrich.append(h)
+
         if not needs_enrich:
             return hits
 
@@ -583,6 +660,7 @@ class DeepRouter:
                 if len(cleaned) >= MIN_ENRICHED_CHARS:
                     hit.text = cleaned
                     self.used.add("httpx")
+                    self._record_fetched_page(hit.url)
             except Exception:
                 return
 
@@ -614,6 +692,7 @@ class DeepRouter:
                 if len(cleaned) >= MIN_ENRICHED_CHARS:
                     hit.text = cleaned
                     self.used.add("scrapfly")
+                    self._record_fetched_page(hit.url)
             except ProviderExhaustedError:
                 self.exhausted.add("scrapfly")
             except Exception:
@@ -659,6 +738,7 @@ class DeepRouter:
                     )
                     if target is not None:
                         target.text = cleaned
+                        self._record_fetched_page(target.url)
                         matched_any = True
                 if matched_any:
                     self.used.add("apify")

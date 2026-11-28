@@ -340,62 +340,399 @@ def matches_excluded_entity(entity_name: str, exclusions: list[str]) -> bool:
     return False
 
 
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+_ARABIC_CHAR_MAP = str.maketrans(
+    {
+        "أ": "ا",
+        "إ": "ا",
+        "آ": "ا",
+        "ٱ": "ا",
+        "ة": "ه",
+        "ى": "ي",
+        "ؤ": "و",
+        "ئ": "ي",
+        "٠": "0",
+        "١": "1",
+        "٢": "2",
+        "٣": "3",
+        "٤": "4",
+        "٥": "5",
+        "٦": "6",
+        "٧": "7",
+        "٨": "8",
+        "٩": "9",
+        "۰": "0",
+        "۱": "1",
+        "۲": "2",
+        "۳": "3",
+        "۴": "4",
+        "۵": "5",
+        "۶": "6",
+        "۷": "7",
+        "۸": "8",
+        "۹": "9",
+    }
+)
+_GERMAN_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("ä", "ae"),
+    ("ö", "oe"),
+    ("ü", "ue"),
+    ("ß", "ss"),
+)
+
+_ARABIC_TO_ENGLISH_GLOSSARY: tuple[tuple[str, str], ...] = (
+    ("مصر", "Egypt"),
+    ("المصري", "Egypt"),
+    ("المصرية", "Egypt"),
+    ("السعودية", "Saudi Arabia"),
+    ("السعودي", "Saudi Arabia"),
+    ("الامارات", "UAE"),
+    ("دبي", "Dubai"),
+    ("الرياض", "Riyadh"),
+    ("القاهره", "Cairo"),
+    ("الشرق الاوسط", "Middle East"),
+    ("سوق الدواء", "pharmaceutical market"),
+    ("الدواء", "pharmaceutical"),
+    ("الادويه", "pharmaceuticals"),
+    ("دواء", "pharmaceutical"),
+    ("ادويه", "pharmaceuticals"),
+    ("صيدليه", "pharmacy"),
+    ("صيدليات", "pharmacies"),
+    ("شركات", "companies"),
+    ("شركه", "company"),
+    ("اكبر", "largest top"),
+    ("افضل", "top leading"),
+    ("مبيعات", "sales revenue"),
+    ("الحصه السوقيه", "market share"),
+    ("حصه سوقيه", "market share"),
+    ("اسعار", "pricing"),
+    ("سعر", "price"),
+    ("منافسين", "competitors"),
+    ("منافس", "competitor"),
+    ("موردين", "vendors"),
+    ("مورد", "vendor"),
+    ("فئات علاجيه", "therapeutic categories"),
+    ("علاجيه", "therapeutic"),
+    ("علامات تجاريه", "brands"),
+    ("ماركات", "brands"),
+    ("نمو", "growth"),
+    ("تقارير", "market report"),
+    ("برمجيات", "SaaS software"),
+    ("تكنولوجيا ماليه", "fintech"),
+    ("لوجستيات", "logistics"),
+    ("تخزين مبرد", "cold storage"),
+    ("تجاره الكترونيه", "e-commerce"),
+)
+
+_HOMEPAGE_TRIVIAL_PATHS = frozenset(
+    {
+        "",
+        "/",
+        "/home",
+        "/index",
+        "/index.html",
+        "/index.htm",
+        "/index.php",
+        "/default.aspx",
+        "/en",
+        "/en-us",
+        "/en-gb",
+        "/ar",
+        "/de",
+        "/fr",
+        "/es",
+    }
+)
+
+_PAYWALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "IQVIA / IMS Health proprietary audit data",
+        re.compile(r"\b(?:iqvia|ims\s+health)\b", re.IGNORECASE),
+    ),
+    (
+        "Nielsen / Circana / IRI retail scanner panels",
+        re.compile(r"\b(?:nielsen(?:iq)?|circana|iri\s+(?:panel|scanner|data))\b", re.IGNORECASE),
+    ),
+    (
+        "SKU-level / prescription-level monthly sales audits",
+        re.compile(
+            r"\b(?:sku[\s-]*level|unit[\s-]*level|prescription[\s-]*level|rx[\s-]*level|"
+            r"monthly\s+(?:pharma|drug|brand|sku|retail)\s+sales|weekly\s+pos\s+sales)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Arabic proprietary monthly pharma/SKU sales",
+        re.compile(
+            r"(?:مبيعات\s+(?:شهريه|شهرية)\s+(?:للادويه|للأدوية|الدواء|الاصناف|الأصناف)|"
+            r"بيانات\s+iqvia|مبيعات\s+(?:كل\s+)?صنف\s+شهري)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Paywalled market research syndicate raw tables",
+        re.compile(
+            r"\b(?:euromonitor|statista\s+pro|gartner\s+full|forrester\s+full|pitchbook\s+raw|bloomberg\s+terminal)\b"
+            r".*\b(?:exact|full|monthly|granular|sku|raw|export)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_SPARSE_METRIC_VALUES = frozenset(
+    {
+        "",
+        "not publicly listed",
+        "not found in retrieved sources",
+        "not found",
+        "not disclosed",
+        "n/a",
+        "na",
+        "unknown",
+        "tbd",
+        "none",
+        "-",
+        "—",
+    }
+)
+
+
+def contains_arabic(text: str) -> bool:
+    """Return True if text contains Arabic script characters."""
+    return bool(text and _ARABIC_CHAR_RE.search(text))
+
+
+def normalize_multilingual_text(text: str) -> str:
+    """
+    Normalize Arabic, German, and Latin text for reliable deduplication and matching:
+      - Arabic: strip diacritics & tatweel; أ/إ/آ -> ا, ة -> ه, ى -> ي, Arabic-Indic digits -> ASCII
+      - German: ä -> ae, ö -> oe, ü -> ue, ß -> ss
+      - Lowercase and collapse whitespace
+    """
+    if not text or not isinstance(text, str):
+        return ""
+    norm = _ARABIC_DIACRITICS_RE.sub("", text)
+    norm = norm.translate(_ARABIC_CHAR_MAP).lower()
+    for src, dst in _GERMAN_REPLACEMENTS:
+        norm = norm.replace(src, dst)
+    return " ".join(norm.split())
+
+
+def build_bilingual_arabic_queries(prompt: str) -> list[str]:
+    """
+    Generate concise English companion search queries for an Arabic research prompt so
+    English-language market reports and press releases are retrieved alongside Arabic sources.
+    """
+    if not contains_arabic(prompt):
+        return []
+    norm_ar = normalize_multilingual_text(prompt)
+    en_parts: list[str] = []
+    # Preserve any Latin brand/organization names or years already inside the Arabic prompt
+    for lat in re.findall(r"[A-Za-z][A-Za-z0-9.+&/-]{1,}|20\d{2}", prompt):
+        if lat not in en_parts:
+            en_parts.append(lat)
+    for ar_term, en_term in _ARABIC_TO_ENGLISH_GLOSSARY:
+        if ar_term in norm_ar and en_term not in en_parts:
+            en_parts.append(en_term)
+
+    if not en_parts:
+        return []
+    core = " ".join(en_parts[:8])
+    queries = [
+        f"{core} market report 2026",
+        f"{core} press release market share annual value",
+    ]
+    return list(dict.fromkeys(q.strip() for q in queries if len(q.strip()) >= 6))
+
+
+def is_homepage_or_root_url(url: str) -> bool:
+    """Return True if the URL points only to a root domain or trivial homepage path."""
+    if not isinstance(url, str) or not url.strip():
+        return True
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return True
+    if parsed.query:
+        return False
+    path = (parsed.path or "").rstrip("/").lower()
+    return path in _HOMEPAGE_TRIVIAL_PATHS
+
+
+def has_concrete_metric(pricing_or_metrics: str) -> bool:
+    """Return True if pricing_or_metrics contains concrete figures/tiers rather than a sparse placeholder."""
+    cleaned = " ".join((pricing_or_metrics or "").strip().lower().split())
+    if cleaned in _SPARSE_METRIC_VALUES:
+        return False
+    return bool(re.search(r"(?:\d|[$€£¥%]|\b(?:free|freemium|enterprise|tier|plan)\b)", cleaned))
+
+
+def is_sparse_metric(pricing_or_metrics: str) -> bool:
+    """Return True if pricing_or_metrics is empty or an explicit 'not listed/not found' placeholder."""
+    cleaned = " ".join((pricing_or_metrics or "").strip().lower().split())
+    return cleaned in _SPARSE_METRIC_VALUES
+
+
+def evidence_quote_supported(quote: str, source_text: str) -> bool:
+    """
+    Verify that an evidence_quote is actually supported by the retrieved source_text
+    (either exact substring after multilingual normalization or >=75% content-token overlap).
+    """
+    q_norm = normalize_multilingual_text(quote or "")
+    s_norm = normalize_multilingual_text(source_text or "")
+    if len(q_norm) < 8 or not s_norm:
+        return False
+    if q_norm in s_norm:
+        return True
+    q_tokens = [t for t in re.findall(r"[a-z0-9\u0600-\u06FF]{2,}", q_norm) if t not in _STOPWORDS]
+    if not q_tokens:
+        return False
+    matched = sum(1 for tok in q_tokens if tok in s_norm)
+    return (matched / len(q_tokens)) >= 0.75
+
+
+def extract_best_evidence_snippet(entity_name: str, source_text: str, max_chars: int = 220) -> str:
+    """Extract a short verbatim sentence/snippet mentioning the entity from fetched text."""
+    if not entity_name or not source_text:
+        return ""
+    sentences = re.split(r"(?<=[.!?\n؟])\s+", source_text.strip())
+    for sent in sentences:
+        s = " ".join(sent.strip().split())
+        if len(s) >= 20 and entity_grounded_in_text(entity_name, s):
+            return (s[: max_chars - 1].rstrip() + "…") if len(s) > max_chars else s
+    return ""
+
+
+def detect_paywalled_query(prompt: str) -> dict[str, object] | None:
+    """
+    Detect queries requesting strictly paywalled or non-public granular datasets
+    (e.g., monthly IQVIA SKU-level sales) and return a concise limitation notice
+    plus publishable research reframing angles.
+    """
+    if not prompt or not isinstance(prompt, str):
+        return None
+    norm = normalize_multilingual_text(prompt)
+    matched_reason: str | None = None
+    for label, pattern in _PAYWALL_PATTERNS:
+        if pattern.search(prompt) or pattern.search(norm):
+            matched_reason = label
+            break
+    if not matched_reason:
+        return None
+
+    is_pharma = bool(
+        re.search(
+            r"(?:pharma|drug|medicine|iqvia|ims|therapeutic|rx|الدواء|الادويه|ادويه|صيدل)",
+            norm,
+            re.IGNORECASE,
+        )
+    )
+    if is_pharma:
+        reframed_angles = [
+            "largest therapeutic categories by publicly reported annual market value and growth",
+            "top pharmaceutical brands or manufacturers cited in public press releases, earnings, and industry reports",
+            "publicly disclosed market share or sales milestones from regulatory/ministry announcements",
+        ]
+    else:
+        reframed_angles = [
+            "largest product or market segments by publicly reported annual value and growth",
+            "top brands or vendors cited in public press releases, earnings calls, and open industry reports",
+            "publicly available pricing tiers, revenue disclosures, and analyst summaries",
+        ]
+
+    notice = (
+        f"Data availability notice: Granular proprietary figures ({matched_reason}) are strictly paywalled "
+        "and not publicly indexed on the open web. JobTruth automatically reframed the search toward "
+        f"publishable angles — such as {reframed_angles[0]} and {reframed_angles[1]} — and will leave "
+        "unverified metrics blank rather than guessing."
+    )
+    augmented_guidance = (
+        "PAYWALL REFRAMING GUIDANCE: The user mentioned proprietary/paywalled data "
+        f"({matched_reason}). Do NOT fabricate private SKU-level or monthly figures. Instead, focus strictly "
+        "on publishable public-web equivalents: "
+        + "; ".join(reframed_angles)
+        + ". Maintain one consistent entity level across all rows."
+    )
+    return {
+        "is_paywalled": True,
+        "reason": matched_reason,
+        "notice": notice,
+        "reframed_angles": reframed_angles,
+        "augmented_guidance": augmented_guidance,
+    }
+
+
 def canonical_entity_key(name: str) -> str:
-    """Normalize an entity/product name to detect overlapping SKU, legal-suffix, or rollout duplicates."""
-    lower = (name or "").strip().lower()
+    """Normalize an entity/product name (incl. Arabic & German) to detect overlapping duplicates."""
+    lower = normalize_multilingual_text(name or "")
     lower = re.sub(r"\([^)]*\)", " ", lower)  # drop parenthetical regional/tier qualifiers
     lower = _ENTITY_SUFFIX_RE.sub(" ", lower)
-    lower = re.sub(r"[^a-z0-9]+", " ", lower).strip()
-    return lower or re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
+    lower = re.sub(r"[^a-z0-9\u0600-\u06FF]+", " ", lower).strip()
+    if lower:
+        return lower
+    fallback = normalize_multilingual_text(name or "")
+    return re.sub(r"[^a-z0-9\u0600-\u06FF]+", " ", fallback).strip()
 
 
 def entity_grounded_in_text(entity_name: str, source_text: str) -> bool:
     """
-    Return True ONLY when `entity_name` (or its normalized core alias) explicitly appears
-    in the retrieved snippet/page content of its cited source.
+    Return True ONLY when `entity_name` (or its normalized Arabic/German/Latin alias)
+    explicitly appears in the retrieved snippet/page content of its cited source.
     """
     if not entity_name or not source_text:
         return False
-    haystack = " ".join(source_text.lower().split())
+    haystack = normalize_multilingual_text(source_text)
     if not haystack:
         return False
 
     candidates: list[str] = []
-    full_norm = " ".join(entity_name.strip().lower().split())
+    full_norm = normalize_multilingual_text(entity_name)
     if full_norm:
         candidates.append(full_norm)
     stripped = canonical_entity_key(entity_name)
     if stripped and stripped not in candidates:
         candidates.append(stripped)
     # Also allow primary brand segment before dash/colon/slash (e.g., "Stripe — Terminal" -> "stripe")
-    head = re.split(r"[:\-–—/|]", entity_name.strip().lower())[0].strip()
+    head = re.split(r"[:\-–—/|]", full_norm)[0].strip()
     head_clean = canonical_entity_key(head)
     if len(head_clean) >= 3 and head_clean not in candidates:
         candidates.append(head_clean)
 
+    compact_haystack = re.sub(r"[^a-z0-9\u0600-\u06FF]", "", haystack)
     for cand in candidates:
         if len(cand) < 2:
             continue
-        if re.search(rf"\b{re.escape(cand)}\b", haystack):
-            return True
-        # Handle domain-style brands like "Otter.ai" vs "otter" or "tl;dv"
-        compact = re.sub(r"[^a-z0-9]", "", cand)
-        if len(compact) >= 4 and compact in re.sub(r"[^a-z0-9]", "", haystack):
+        if _ARABIC_CHAR_RE.search(cand):
+            if cand in haystack:
+                return True
+        else:
+            if re.search(rf"\b{re.escape(cand)}\b", haystack):
+                return True
+        # Handle domain-style brands like "Otter.ai" vs "otter" or "tl;dv" or Arabic compounds
+        compact = re.sub(r"[^a-z0-9\u0600-\u06FF]", "", cand)
+        if len(compact) >= 4 and compact in compact_haystack:
             return True
 
     # Multi-word entity fallback: require all significant words (>=3 chars) to appear in text
-    sig_words = [w for w in re.findall(r"[a-z0-9]{3,}", stripped) if w not in _STOPWORDS]
-    if len(sig_words) >= 2 and all(re.search(rf"\b{re.escape(w)}\b", haystack) for w in sig_words):
-        return True
+    sig_words = [
+        w for w in re.findall(r"[a-z0-9\u0600-\u06FF]{3,}", stripped) if w not in _STOPWORDS
+    ]
+    if len(sig_words) >= 2:
+        if all(
+            (w in haystack if _ARABIC_CHAR_RE.search(w) else bool(re.search(rf"\b{re.escape(w)}\b", haystack)))
+            for w in sig_words
+        ):
+            return True
     return False
 
 
 def extract_query_terms(query: str, exclusions: list[str] | None = None) -> set[str]:
-    """Extract informative lowercase search terms from a prompt/query, omitting stopwords and excluded names."""
+    """Extract informative normalized search terms (Latin, German, Arabic), omitting stopwords and exclusions."""
     excl_tokens: set[str] = set()
     for ex in exclusions or []:
-        excl_tokens.update(re.findall(r"[a-z0-9]{2,}", ex.lower()))
-    tokens = re.findall(r"[a-z0-9]{2,}", (query or "").lower())
+        excl_tokens.update(re.findall(r"[a-z0-9\u0600-\u06FF]{2,}", normalize_multilingual_text(ex)))
+    tokens = re.findall(r"[a-z0-9\u0600-\u06FF]{2,}", normalize_multilingual_text(query or ""))
     terms = {t for t in tokens if t not in _STOPWORDS and t not in excl_tokens and not t.isdigit()}
     return terms
 
@@ -416,15 +753,24 @@ def score_search_hit_relevance(
     if not query_terms:
         return (provider_score if provider_score is not None else 1.0), 1
 
-    title_l = (title or "").lower()
-    body_l = f"{title_l} {(snippet or '').lower()} {(text or '')[:1500].lower()} {(url or '').lower()}"
+    title_l = normalize_multilingual_text(title or "")
+    body_l = (
+        f"{title_l} {normalize_multilingual_text(snippet or '')} "
+        f"{normalize_multilingual_text((text or '')[:1500])} {(url or '').lower()}"
+    )
     matched = 0
     title_hits = 0
     for term in query_terms:
-        pat = rf"\b{re.escape(term)}"
-        if re.search(pat, body_l):
+        if _ARABIC_CHAR_RE.search(term):
+            hit_body = term in body_l
+            hit_title = term in title_l
+        else:
+            pat = rf"\b{re.escape(term)}"
+            hit_body = bool(re.search(pat, body_l))
+            hit_title = bool(re.search(pat, title_l))
+        if hit_body:
             matched += 1
-            if re.search(pat, title_l):
+            if hit_title:
                 title_hits += 1
 
     overlap_ratio = matched / max(1, len(query_terms))

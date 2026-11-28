@@ -16,17 +16,27 @@ def validate_export_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     """
     Enforce strict Pydantic ResearchItem validation before serializing .xlsx/.csv exports
     so ungrounded or malformed rows never leak into downloadable files.
+    Preserves Entity Type, Confidence, and Evidence Quote with backwards-compatible defaults.
     """
     validated: list[dict[str, str]] = []
     for row in rows:
         try:
+            raw_metrics = row.get("Pricing / Metrics")
+            pricing_val = (
+                str(raw_metrics).strip()
+                if raw_metrics is not None
+                else "Not found in retrieved sources"
+            )
             item = ResearchItem.model_validate(
                 {
                     "name": str(row.get("Name") or "").strip(),
                     "category": str(row.get("Category") or "General").strip(),
                     "key_details": str(row.get("Key Details") or "").strip(),
-                    "pricing_or_metrics": str(row.get("Pricing / Metrics") or "Not publicly listed").strip(),
-                    "notes": str(row.get("Notes") or "Verified source").strip(),
+                    "pricing_or_metrics": pricing_val,
+                    "notes": str(row.get("Notes") or "").strip(),
+                    "entity_type": str(row.get("Entity Type") or "Company").strip(),
+                    "confidence": str(row.get("Confidence") or "Medium").strip(),
+                    "evidence_quote": str(row.get("Evidence Quote") or "").strip(),
                     "source_url": str(row.get("Source URL") or "").strip(),
                 }
             )
@@ -39,6 +49,9 @@ def validate_export_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
                 "Key Details": item.key_details.strip(),
                 "Pricing / Metrics": item.pricing_or_metrics.strip(),
                 "Notes": item.notes.strip(),
+                "Entity Type": item.entity_type.strip(),
+                "Confidence": item.confidence,
+                "Evidence Quote": item.evidence_quote.strip(),
                 "Source URL": str(item.source_url),
             }
         )
@@ -109,7 +122,10 @@ def export_rows_to_excel_bytes(
         "Category": 20,
         "Key Details": 44,
         "Pricing / Metrics": 26,
-        "Notes": 38,
+        "Notes": 36,
+        "Entity Type": 18,
+        "Confidence": 14,
+        "Evidence Quote": 44,
         "Source URL": 40,
     }
     for col_idx, col_name in enumerate(columns, start=1):

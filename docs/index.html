@@ -208,6 +208,7 @@
             <div id="deep-providers-list" class="deep-providers-list"></div>
           </div>
 
+          <div id="deep-limitation-banner" class="banner banner-limitation hidden" role="note"></div>
           <div id="deep-error-banner" class="banner banner-error hidden" role="alert"></div>
 
           <div id="deep-export-row" class="export-row deep-export-row hidden">
@@ -218,6 +219,14 @@
               📄 Download CSV
             </button>
           </div>
+
+          <details id="deep-run-audit-drawer" class="run-audit-drawer hidden">
+            <summary class="audit-summary">
+              <span>Run Audit</span>
+              <span id="deep-audit-summary-meta" class="audit-summary-meta">0 queries · 0 pages read</span>
+            </summary>
+            <div id="deep-run-audit-body" class="audit-body"></div>
+          </details>
 
           <div class="deep-preview-head">
             <h3 class="deep-preview-title">Live Validated Preview (latest 20 rows)</h3>
@@ -231,12 +240,15 @@
                   <th>Key Details</th>
                   <th>Pricing / Metrics</th>
                   <th>Notes</th>
+                  <th>Entity Type</th>
+                  <th>Confidence</th>
+                  <th>Evidence Quote</th>
                   <th>Source URL</th>
                 </tr>
               </thead>
               <tbody id="deep-preview-tbody">
                 <tr>
-                  <td colspan="6" class="deep-preview-empty">
+                  <td colspan="9" class="deep-preview-empty">
                     Planning diverse search waves &amp; discovering verified sources…
                   </td>
                 </tr>
@@ -274,8 +286,34 @@
           </div>
         </div>
 
+        <div id="data-limitation-banner" class="banner banner-limitation hidden" role="note"></div>
         <div id="guardrail-note" class="guardrail-note hidden"></div>
         <div id="flagged-banner" class="banner banner-warning hidden"></div>
+
+        <!-- Collapsible Run Audit Drawer -->
+        <details id="run-audit-drawer" class="run-audit-drawer hidden">
+          <summary class="audit-summary">
+            <span>Run Audit</span>
+            <span id="audit-summary-meta" class="audit-summary-meta">0 queries · 0 pages read</span>
+          </summary>
+          <div id="run-audit-body" class="audit-body"></div>
+        </details>
+
+        <!-- Clean Confidence Filter & Sort Toolbar -->
+        <div id="results-toolbar" class="results-toolbar hidden">
+          <div class="toolbar-left">
+            <span id="entity-level-pill" class="entity-level-pill hidden"></span>
+            <div id="confidence-filter-pills" class="filter-pills" role="group" aria-label="Filter by confidence">
+              <button type="button" class="filter-pill active" data-conf="All">All</button>
+              <button type="button" class="filter-pill" data-conf="High">High</button>
+              <button type="button" class="filter-pill" data-conf="Medium">Medium</button>
+              <button type="button" class="filter-pill" data-conf="Low">Low</button>
+            </div>
+          </div>
+          <button id="confidence-sort-btn" type="button" class="btn-sort" aria-pressed="false">
+            Sort: Default
+          </button>
+        </div>
 
         <div class="table-wrap">
           <table class="results-table">

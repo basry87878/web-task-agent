@@ -64,8 +64,10 @@ from app.schemas import (
     ExportRequest,
     PresetOut,
     PresetsResponse,
+    REPORT_COLUMNS,
     ResearchRequest,
     ResearchResponse,
+    RunAudit,
 )
 
 logger = logging.getLogger("jobtruth.api")
@@ -310,7 +312,7 @@ async def api_research(body: ResearchRequest, request: Request) -> ResearchRespo
             return ResearchResponse(
                 title=title,
                 executive_summary=decision.message,
-                columns=["Name", "Category", "Key Details", "Pricing / Metrics", "Notes", "Source URL"],
+                columns=list(REPORT_COLUMNS),
                 rows=[],
                 flagged_rows=[],
                 model_used="Intent Guardrail",
@@ -320,6 +322,9 @@ async def api_research(body: ResearchRequest, request: Request) -> ResearchRespo
                 cached=False,
                 filename=make_safe_filename(title, ext="xlsx"),
                 runs_remaining=research_limiter.remaining(key),
+                entity_level=None,
+                data_limitation_notice=None,
+                run_audit=RunAudit(),
             )
         prompt_to_run = decision.cleaned_prompt
 
@@ -353,6 +358,9 @@ async def api_research(body: ResearchRequest, request: Request) -> ResearchRespo
             cached=True,
             filename=cached_outcome.filename,
             runs_remaining=runs_rem,
+            entity_level=cached_outcome.entity_level,
+            data_limitation_notice=cached_outcome.data_limitation_notice,
+            run_audit=cached_outcome.run_audit,
         )
 
     # Enforce server-side rate limit (3 uncached custom runs per session/IP) + anti-spam cooldown
@@ -422,6 +430,9 @@ async def api_research(body: ResearchRequest, request: Request) -> ResearchRespo
         cached=outcome.cached,
         filename=outcome.filename,
         runs_remaining=runs_rem,
+        entity_level=outcome.entity_level,
+        data_limitation_notice=outcome.data_limitation_notice,
+        run_audit=outcome.run_audit,
     )
 
 
