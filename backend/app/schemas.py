@@ -20,8 +20,82 @@ REPORT_COLUMNS: list[str] = [
 ]
 
 
+class ExtractedResearchItem(BaseModel):
+    """
+    LLM-facing extraction row schema.
+    Forces the LLM to cite an integer `source_id` from the numbered SOURCES list (NEVER a raw URL string),
+    declare `entity_type` + `matches_requested_entity`, supply `time_period` + verbatim `evidence_quote`,
+    and restrict `notes` strictly to Source Period & Caveats.
+    """
+
+    name: str = Field(..., min_length=1, max_length=160)
+    category: str = Field(..., min_length=1, max_length=120)
+    entity_type: str = Field(
+        ...,
+        min_length=1,
+        max_length=80,
+        description="Exact entity type of this row (e.g., drug_product, company, therapeutic_category, saas_tool).",
+    )
+    matches_requested_entity: bool = Field(
+        ...,
+        description="True ONLY if this row strictly matches the user's requested_entity_type (False for distributors, macro market totals, or off-type entities).",
+    )
+    key_details: str = Field(
+        ...,
+        min_length=1,
+        max_length=500,
+        description="Qualitative insights strictly supported by the assigned source_id text (no numbers repeated from pricing_or_metrics).",
+    )
+    pricing_or_metrics: str = Field(
+        default="Not found in retrieved sources",
+        max_length=250,
+        description="Exact numeric figure/pricing from ONE single source_id with its time_period, or 'Not found in retrieved sources'. No qualitative filler and no cross-source range merging.",
+    )
+    time_period: str = Field(
+        default="",
+        max_length=80,
+        description="Exact time period stated in the source for the metric (e.g., 'H1 2026', 'Jan-Apr 2026', 'FY 2025', 'monthly'), or empty if not stated.",
+    )
+    notes: str = Field(
+        default="",
+        max_length=400,
+        description="Source Period & Caveats ONLY (exact time window, scope mismatch vs. prompt, or verbatim source caveat). ZERO generic advice or recommendations.",
+    )
+    confidence: Literal["High", "Medium", "Low"] = Field(default="Medium")
+    evidence_quote: str = Field(
+        default="",
+        max_length=320,
+        description="Short verbatim snippet copied directly from the assigned source_id text.",
+    )
+    source_id: int = Field(
+        ...,
+        ge=1,
+        description="Exact integer ID [1], [2], [3]... of the SINGLE source in SOURCES that supports this row.",
+    )
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _normalize_ext_confidence(cls, value: object) -> str:
+        raw = str(value or "Medium").strip().lower()
+        if raw == "high":
+            return "High"
+        if raw == "low":
+            return "Low"
+        return "Medium"
+
+
+class ExtractedResearchReport(BaseModel):
+    """LLM-facing structured report schema using integer `source_id` citations instead of raw URLs."""
+
+    title: str = Field(..., min_length=3, max_length=140)
+    executive_summary: str = Field(..., min_length=10, max_length=800)
+    entity_level: str = Field(default="", max_length=80)
+    data_limitation_notice: str | None = Field(default=None, max_length=600)
+    items: list[ExtractedResearchItem] = Field(default_factory=list, min_length=0, max_length=25)
+
+
 class ResearchItem(BaseModel):
-    """A single structured row in a business research spreadsheet."""
+    """A single structured row in a business research spreadsheet (post source_id mapping)."""
 
     name: str = Field(
         ...,
@@ -50,29 +124,34 @@ class ResearchItem(BaseModel):
         max_length=250,
         description=(
             "Concise quantitative numbers, pricing tiers, limits, or percentages ONLY supported by "
-            "fetched text (e.g., 'Free: 300 mins; Pro: $16.99/mo' or 'FY26 Rev: $4.2B (+18% YoY)'). "
-            "Leave empty or use 'Not found in retrieved sources' if absent — never pad from memory."
+            "ONE fetched source with exact time_period. Leave empty or use 'Not found in retrieved sources' if absent."
         ),
     )
     notes: str = Field(
-        default="",
+        default="—",
         max_length=400,
-        description=(
-            "Concise actionable takeaway, trade-off, or outreach angle strictly grounded in fetched "
-            "text, without duplicating Key Details or Pricing / Metrics."
-        ),
+        description="Source Period & Caveats ONLY (exact time window, scope mismatch, or verbatim source caveat).",
     )
     entity_type: str = Field(
         default="Company",
         max_length=80,
-        description="Consistent entity level for this row (e.g., 'Company', 'Brand', 'Vendor', 'Product', 'Therapeutic Category').",
+        description="Consistent entity level for this row (e.g., 'drug_product', 'Company', 'Brand', 'therapeutic_category').",
+    )
+    matches_requested_entity: bool = Field(
+        default=True,
+        description="Whether this row matches the planner's requested_entity_type.",
+    )
+    time_period: str = Field(
+        default="",
+        max_length=80,
+        description="Exact time period stated in the source for the row's metric.",
     )
     confidence: Literal["High", "Medium", "Low"] = Field(
         default="Medium",
         description=(
             "High: direct figure/quote verified on a specific non-homepage URL; "
             "Medium: supported from a specific fetched page, missing exact figures; "
-            "Low: weak source, homepage/domain-level fallback only, or unverified."
+            "Low: weak source, root/unverified URL, qualitative-only metric, or proximity mismatch."
         ),
     )
     evidence_quote: str = Field(
@@ -80,19 +159,28 @@ class ResearchItem(BaseModel):
         max_length=320,
         description="Short verbatim snippet copied directly from the fetched source page supporting the row's claims.",
     )
-    source_status: Literal["verified_deep_url", "homepage_url", "domain_fallback"] = Field(
-        default="verified_deep_url",
-        description="Provenance quality of source_url (verified_deep_url, homepage_url, or domain_fallback).",
+    source_id: int | None = Field(
+        default=None,
+        ge=1,
+        description="Integer ID [1], [2], ... referencing the single assigned source.",
     )
-    source_url: HttpUrl = Field(
-        ...,
-        description="Exact verified http:// or https:// URL returned by search or extract during this run.",
+    source_status: Literal["verified_deep_url", "homepage_url", "domain_fallback", "unverified_or_root"] = Field(
+        default="verified_deep_url",
+        description="Provenance quality of source_url.",
+    )
+    source_url: HttpUrl | None = Field(
+        default=None,
+        description="Exact verified http:// or https:// URL mapped from source_id (None if missing/invalid/root).",
     )
 
     @field_validator("source_url", mode="before")
     @classmethod
     def _enforce_http_scheme(cls, value: object) -> object:
-        raw = str(value).strip() if value is not None else ""
+        if value is None:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
         if not is_safe_http_url(raw):
             raise ValueError("source_url must use an http:// or https:// scheme with a valid host.")
         return raw
@@ -172,28 +260,29 @@ class RunAudit(BaseModel):
 
 def compute_row_confidence(
     *,
-    source_url: str,
+    source_url: str | None,
     source_status: str,
     pricing_or_metrics: str,
     evidence_quote: str,
     source_text: str,
+    cap_low: bool = False,
 ) -> Literal["High", "Medium", "Low"]:
     """
     Deterministically assign row confidence:
-      - High: direct figure or verified verbatim quote on a specific non-homepage URL.
+      - High: direct figure or verified verbatim quote on a specific non-homepage, non-archive URL.
       - Medium: supported from a specific fetched page, but missing exact figures/quote.
-      - Low: domain-level fallback only, homepage-only without concrete evidence, or unverified.
+      - Low: missing/invalid/root URL, domain-level fallback, rejected qualitative/distant metric, or unverified.
     """
     from app.guardrails import (
         evidence_quote_supported,
         has_concrete_metric,
-        is_homepage_or_root_url,
+        is_root_or_archive_url,
     )
 
-    if source_status == "domain_fallback":
+    if cap_low or not source_url or source_status in ("domain_fallback", "unverified_or_root"):
         return "Low"
 
-    is_deep = source_status == "verified_deep_url" and not is_homepage_or_root_url(source_url)
+    is_deep = source_status == "verified_deep_url" and not is_root_or_archive_url(source_url)
     has_metric = has_concrete_metric(pricing_or_metrics)
     quote_ok = bool(evidence_quote and (not source_text or evidence_quote_supported(evidence_quote, source_text)))
 
@@ -201,10 +290,60 @@ def compute_row_confidence(
         return "High"
     if is_deep:
         return "Medium"
-    # Homepage URL: downgrade to Low if lacking concrete metric/quote, otherwise Medium
     if has_metric and quote_ok:
         return "Medium"
     return "Low"
+
+
+def map_extracted_report_to_research_report(
+    extracted: ExtractedResearchReport,
+    source_id_map: dict[int, str],
+) -> ResearchReport:
+    """
+    Deterministically map an LLM ExtractedResearchReport (`source_id: int`) into a ResearchReport
+    by resolving `source_id -> exact_url` in Python.
+    If `source_id` is missing, invalid, or resolves to a root/archive URL, sets `source_url = None`,
+    `confidence = "Low"`, and `source_status = "unverified_or_root"` (NEVER fabricates a domain fallback).
+    """
+    from app.guardrails import is_root_or_archive_url
+
+    mapped_items: list[ResearchItem] = []
+    for ext in extracted.items:
+        resolved_url = source_id_map.get(ext.source_id)
+        if not resolved_url or not is_safe_http_url(resolved_url) or is_root_or_archive_url(resolved_url):
+            final_url: str | None = None
+            status: Literal["verified_deep_url", "homepage_url", "domain_fallback", "unverified_or_root"] = "unverified_or_root"
+            conf: Literal["High", "Medium", "Low"] = "Low"
+        else:
+            final_url = resolved_url
+            status = "verified_deep_url"
+            conf = ext.confidence
+
+        mapped_items.append(
+            ResearchItem(
+                name=ext.name,
+                category=ext.category,
+                entity_type=ext.entity_type,
+                matches_requested_entity=ext.matches_requested_entity,
+                key_details=ext.key_details,
+                pricing_or_metrics=ext.pricing_or_metrics,
+                time_period=ext.time_period,
+                notes=ext.notes,
+                confidence=conf,
+                evidence_quote=ext.evidence_quote,
+                source_id=ext.source_id,
+                source_status=status,
+                source_url=final_url,
+            )
+        )
+
+    return ResearchReport(
+        title=extracted.title,
+        executive_summary=extracted.executive_summary,
+        entity_level=extracted.entity_level,
+        data_limitation_notice=extracted.data_limitation_notice,
+        items=mapped_items,
+    )
 
 
 def _normalize_entity_level_key(label: str) -> str:
@@ -265,30 +404,43 @@ def verify_and_flag_report(
     verified_url_map: dict[str, str],
     exclusions: list[str] | None = None,
     url_content_map: dict[str, str] | None = None,
+    *,
+    prompt: str = "",
+    source_id_map: dict[int, str] | None = None,
+    source_text_map: dict[int, str] | None = None,
+    requested_entity_type: str | None = None,
 ) -> tuple[ResearchReport, list[FlaggedRow], int]:
     """
-    Post-extraction grounding, domain-fallback, entity-level consistency, evidence-quote verification,
-    confidence scoring, negative-exclusion, and multilingual SKU deduplication validator:
-      1. Drops any row matching negative exclusions.
-      2. Drops any row whose entity name (incl. Arabic/German normalization) does not appear in
-         the snippet/content of its cited source_url (when url_content_map is supplied).
-      3. Marks domain-level fallbacks as `source_status="domain_fallback"` and `confidence="Low"`
-         (dropping them immediately if ungrounded in domain text).
-      4. Verifies `evidence_quote` against retrieved source text (clearing fabricated quotes and
-         falling back to a short verbatim snippet when available).
-      5. Computes deterministic `confidence` (High / Medium / Low) and enforces consistent `entity_type`.
-      6. Deduplicates overlapping rows sharing the same canonical entity/SKU unless pricing differs materially.
-      7. Allows clean 0-row abstention and 1-row outputs without padding.
+    Deterministic post-extraction validator & post-processor:
+      1. `source_id` URL mapping: when `source_id_map` is provided, resolves `source_id -> exact_url`
+         in Python. Missing, invalid, or root/archive URLs set `source_url = None`, `confidence = "Low"`,
+         and NEVER show a fake domain-fallback link.
+      2. Entity consistency: filters out rows where `matches_requested_entity == False` OR deterministic
+         off-type checks trigger (e.g., distributors or total-market rows in a 'drug_product' table).
+         Surfaces dropped macro-market facts in `executive_summary` instead of table rows.
+      3. Grounding & anti-snippet-bleed proximity check: verifies entity appearance AND checks that
+         every extracted metric number appears within ~300 chars of the entity in the SINGLE assigned
+         source's text. Rejects distant/bleed numbers -> 'Not found in retrieved sources' & Low confidence.
+      4. Numeric metrics & time period enforcement: rejects qualitative filler when numeric metrics
+         are requested; appends '(period not stated in source)' when a numeric figure lacks a period.
+      5. Notes sanitization: strips generic consultant/outreach advice (English & Arabic), retaining
+         only Source Period & Caveats (or '—').
+      6. Multilingual deduplication & negative exclusions.
     Returns (cleaned_report, flagged_rows, unverified_dropped_count).
     """
     from app.guardrails import (
         canonical_entity_key,
+        enforce_numeric_metrics_and_period,
         entity_grounded_in_text,
         evidence_quote_supported,
         extract_best_evidence_snippet,
         is_homepage_or_root_url,
+        is_off_type_entity,
+        is_root_or_archive_url,
         is_sparse_metric,
         matches_excluded_entity,
+        sanitize_source_notes,
+        verify_numbers_near_entity,
     )
 
     if not report.items:
@@ -306,11 +458,12 @@ def verify_and_flag_report(
     verified_items: list[ResearchItem] = []
     item_flags: list[list[str]] = []
     seen_entities: dict[str, list[str]] = {}  # canonical_key -> list of kept pricing_or_metrics
+    dropped_macro_facts: list[str] = []
     unverified_dropped = 0
     excl_list = exclusions or []
 
-    # Determine dominant entity level when multiple rows are present
-    target_entity_level = (report.entity_level or "").strip()
+    # Determine target entity level
+    target_entity_level = (requested_entity_type or report.entity_level or "").strip()
     if not target_entity_level:
         counts: dict[str, tuple[int, str]] = {}
         for it in report.items:
@@ -322,64 +475,161 @@ def verify_and_flag_report(
             target_entity_level = max(counts.values(), key=lambda pair: pair[0])[1]
     target_level_key = _normalize_entity_level_key(target_entity_level)
 
+    use_strict_source_id = source_id_map is not None
+
     for item in report.items:
+        # 1. Negative exclusions
         if excl_list and matches_excluded_entity(item.name, excl_list):
             unverified_dropped += 1
             continue
 
-        raw_url = str(item.source_url)
-        if not is_safe_http_url(raw_url):
+        # 2. Entity-type consistency enforcement in Python
+        if not item.matches_requested_entity:
             unverified_dropped += 1
+            is_off, kind = is_off_type_entity(
+                item.name, item.category, item.entity_type, requested_entity_type or ""
+            )
+            if kind == "macro_market_total" and item.pricing_or_metrics and not is_sparse_metric(item.pricing_or_metrics):
+                dropped_macro_facts.append(f"{item.name}: {item.pricing_or_metrics}")
             continue
+
+        if requested_entity_type:
+            is_off, kind = is_off_type_entity(
+                item.name, item.category, item.entity_type, requested_entity_type
+            )
+            if is_off:
+                unverified_dropped += 1
+                if kind == "macro_market_total" and item.pricing_or_metrics and not is_sparse_metric(item.pricing_or_metrics):
+                    dropped_macro_facts.append(f"{item.name}: {item.pricing_or_metrics}")
+                continue
 
         reasons: list[str] = []
         chosen_item: ResearchItem | None = None
-        source_status: Literal["verified_deep_url", "homepage_url", "domain_fallback"] = "verified_deep_url"
+        source_status: Literal["verified_deep_url", "homepage_url", "domain_fallback", "unverified_or_root"] = "verified_deep_url"
         cited_corpus = ""
+        cap_low = False
 
-        if not verified_url_map:
-            source_status = "homepage_url" if is_homepage_or_root_url(raw_url) else "verified_deep_url"
-            chosen_item = item
-        else:
-            norm = normalize_url(raw_url)
-            if norm in verified_url_map and is_safe_http_url(verified_url_map[norm]):
-                if url_content_map is not None:
-                    cited_corpus = url_content_map.get(norm, "")
-                    if not entity_grounded_in_text(item.name, cited_corpus):
-                        unverified_dropped += 1
-                        continue
-                resolved_url = verified_url_map[norm]
-                source_status = "homepage_url" if is_homepage_or_root_url(resolved_url) else "verified_deep_url"
-                chosen_item = item.model_copy(update={"source_url": resolved_url})
+        if use_strict_source_id and item.source_id is not None:
+            mapped_url = (source_id_map or {}).get(item.source_id)
+            mapped_text = (source_text_map or {}).get(item.source_id, "")
+            if not mapped_text and mapped_url and url_content_map:
+                mapped_text = url_content_map.get(normalize_url(mapped_url), "")
+
+            if not mapped_url or not is_safe_http_url(mapped_url) or is_root_or_archive_url(mapped_url):
+                # Missing, invalid, or root/archive URL -> NO fake domain fallback!
+                cited_corpus = mapped_text
+                if cited_corpus and not entity_grounded_in_text(item.name, cited_corpus):
+                    unverified_dropped += 1
+                    continue
+                chosen_item = item.model_copy(update={"source_url": None})
+                source_status = "unverified_or_root"
+                cap_low = True
+                reasons.append("Unverified or root-domain source — deep article URL not found")
             else:
-                host = urlparse(raw_url).netloc.lower().removeprefix("www.")
-                if host in domain_fallback:
-                    # Only allow domain-fallback when entity name is explicitly confirmed in retrieved text from that domain
-                    if url_content_map is not None:
-                        cited_corpus = "\n".join(domain_text_map.get(host, []))
-                        if not entity_grounded_in_text(item.name, cited_corpus):
-                            unverified_dropped += 1
-                            continue
-                    chosen_item = item.model_copy(update={"source_url": domain_fallback[host]})
-                    source_status = "domain_fallback"
-                    reasons.append("source_status=domain_fallback — domain-level URL match only")
+                cited_corpus = mapped_text
+                if cited_corpus and not entity_grounded_in_text(item.name, cited_corpus):
+                    unverified_dropped += 1
+                    continue
+                chosen_item = item.model_copy(update={"source_url": mapped_url})
+                source_status = "verified_deep_url"
+        else:
+            raw_url = str(item.source_url) if item.source_url is not None else ""
+            if not raw_url:
+                if use_strict_source_id:
+                    chosen_item = item.model_copy(update={"source_url": None})
+                    source_status = "unverified_or_root"
+                    cap_low = True
+                    reasons.append("Missing source_id — source URL unverified")
                 else:
                     unverified_dropped += 1
                     continue
+            elif not is_safe_http_url(raw_url):
+                unverified_dropped += 1
+                continue
+            elif not verified_url_map:
+                source_status = "homepage_url" if is_homepage_or_root_url(raw_url) else "verified_deep_url"
+                chosen_item = item
+            else:
+                norm = normalize_url(raw_url)
+                if norm in verified_url_map and is_safe_http_url(verified_url_map[norm]):
+                    if url_content_map is not None:
+                        cited_corpus = url_content_map.get(norm, "")
+                        if not entity_grounded_in_text(item.name, cited_corpus):
+                            unverified_dropped += 1
+                            continue
+                    resolved_url = verified_url_map[norm]
+                    if use_strict_source_id and is_root_or_archive_url(resolved_url):
+                        chosen_item = item.model_copy(update={"source_url": None})
+                        source_status = "unverified_or_root"
+                        cap_low = True
+                        reasons.append("Root/archive URL rejected — deep article URL required")
+                    else:
+                        source_status = "homepage_url" if is_homepage_or_root_url(resolved_url) else "verified_deep_url"
+                        chosen_item = item.model_copy(update={"source_url": resolved_url})
+                else:
+                    if use_strict_source_id:
+                        # Strict mode never fabricates a domain-fallback link
+                        chosen_item = item.model_copy(update={"source_url": None})
+                        source_status = "unverified_or_root"
+                        cap_low = True
+                        reasons.append("Source URL did not match an assigned source_id")
+                    else:
+                        host = urlparse(raw_url).netloc.lower().removeprefix("www.")
+                        if host in domain_fallback:
+                            if url_content_map is not None:
+                                cited_corpus = "\n".join(domain_text_map.get(host, []))
+                                if not entity_grounded_in_text(item.name, cited_corpus):
+                                    unverified_dropped += 1
+                                    continue
+                            chosen_item = item.model_copy(update={"source_url": domain_fallback[host]})
+                            source_status = "domain_fallback"
+                            cap_low = True
+                            reasons.append("source_status=domain_fallback — domain-level URL match only")
+                        else:
+                            unverified_dropped += 1
+                            continue
 
         if chosen_item is not None:
+            # 3. Deterministic qualitative-filler rejection & time-period enforcement
+            processed_metrics = chosen_item.pricing_or_metrics
+            if prompt:
+                processed_metrics, qual_rejected, metric_reasons = enforce_numeric_metrics_and_period(
+                    processed_metrics,
+                    prompt=prompt,
+                    source_text=cited_corpus,
+                    time_period=chosen_item.time_period,
+                )
+                if qual_rejected:
+                    cap_low = True
+                reasons.extend(metric_reasons)
+
+            # 4. Anti-snippet-bleed proximity check (~300 chars around entity in SINGLE source_id text)
+            if cited_corpus and not is_sparse_metric(processed_metrics):
+                near_ok, bad_nums = verify_numbers_near_entity(
+                    chosen_item.name,
+                    processed_metrics,
+                    cited_corpus,
+                    window_chars=300,
+                )
+                if not near_ok:
+                    processed_metrics = "Not found in retrieved sources"
+                    cap_low = True
+                    reasons.append(
+                        f"Rejected metric number(s) ({', '.join(bad_nums[:3])}) not found within 300 chars of entity in assigned source"
+                    )
+
+            # 5. Deduplication (multilingual canonical entity key)
             canon_key = canonical_entity_key(chosen_item.name)
             existing_pricings = seen_entities.get(canon_key, [])
             if existing_pricings:
-                # Consolidate overlapping rows unless pricing/tier structure differs materially from every kept row
                 if not all(
-                    _has_materially_different_pricing(chosen_item.pricing_or_metrics, prev_p)
+                    _has_materially_different_pricing(processed_metrics, prev_p)
                     for prev_p in existing_pricings
                 ):
                     continue
-            seen_entities.setdefault(canon_key, []).append(chosen_item.pricing_or_metrics)
+            seen_entities.setdefault(canon_key, []).append(processed_metrics)
 
-            # Verify evidence_quote against fetched source text
+            # 6. Verify evidence_quote against the SINGLE assigned source text
             verified_quote = (chosen_item.evidence_quote or "").strip()
             if cited_corpus:
                 if verified_quote and not evidence_quote_supported(verified_quote, cited_corpus):
@@ -387,27 +637,34 @@ def verify_and_flag_report(
                 if not verified_quote:
                     verified_quote = extract_best_evidence_snippet(chosen_item.name, cited_corpus)
 
-            # Enforce consistent entity_type across the run
+            # 7. Sanitize Notes -> Source Period & Caveats ONLY (zero generic advice)
+            sanitized_notes = sanitize_source_notes(
+                chosen_item.notes,
+                time_period=chosen_item.time_period,
+            )
+
+            # 8. Consistent entity_type
             row_entity_type = (chosen_item.entity_type or target_entity_level or "Company").strip()
             if target_level_key and _normalize_entity_level_key(row_entity_type) != target_level_key:
-                # Flag inconsistent entity level and harmonize if ambiguous, or mark Low
                 reasons.append(f"Entity level differs from primary run level ({target_entity_level})")
             elif target_entity_level:
                 row_entity_type = target_entity_level
 
             row_confidence = compute_row_confidence(
-                source_url=str(chosen_item.source_url),
+                source_url=str(chosen_item.source_url) if chosen_item.source_url else None,
                 source_status=source_status,
-                pricing_or_metrics=chosen_item.pricing_or_metrics,
+                pricing_or_metrics=processed_metrics,
                 evidence_quote=verified_quote,
                 source_text=cited_corpus,
+                cap_low=cap_low,
             )
 
-            pm_lower = chosen_item.pricing_or_metrics.strip().lower()
+            pm_lower = processed_metrics.strip().lower()
             if pm_lower in ("not publicly listed", "n/a", "unknown", "tbd", "none"):
                 reasons.append("Pricing or metrics not publicly listed")
-            elif is_sparse_metric(chosen_item.pricing_or_metrics):
-                reasons.append("Metrics not found in retrieved sources")
+            elif is_sparse_metric(processed_metrics):
+                if not any("not found" in r.lower() or "rejected" in r.lower() for r in reasons):
+                    reasons.append("Metrics not found in retrieved sources")
             if source_status == "homepage_url":
                 reasons.append("Homepage URL only — verify deep source page")
             if len(chosen_item.key_details.strip()) < 15:
@@ -415,6 +672,8 @@ def verify_and_flag_report(
 
             chosen_item = chosen_item.model_copy(
                 update={
+                    "pricing_or_metrics": processed_metrics,
+                    "notes": sanitized_notes,
                     "entity_type": row_entity_type,
                     "confidence": row_confidence,
                     "evidence_quote": verified_quote[:320],
@@ -423,6 +682,12 @@ def verify_and_flag_report(
             )
             verified_items.append(chosen_item)
             item_flags.append(reasons)
+
+    summary_text = report.executive_summary
+    if dropped_macro_facts:
+        macro_note = " Macro-market context excluded from entity rows: " + "; ".join(dropped_macro_facts[:3]) + "."
+        if len(summary_text) + len(macro_note) <= 800:
+            summary_text = (summary_text.rstrip() + macro_note).strip()
 
     if not verified_items:
         abstention_summary = (
@@ -433,7 +698,7 @@ def verify_and_flag_report(
                 update={
                     "items": [],
                     "entity_level": target_entity_level,
-                    "executive_summary": report.executive_summary or abstention_summary,
+                    "executive_summary": summary_text or abstention_summary,
                 }
             ),
             [],
@@ -451,6 +716,7 @@ def verify_and_flag_report(
             update={
                 "items": verified_items,
                 "entity_level": target_entity_level,
+                "executive_summary": summary_text,
             }
         ),
         flagged_rows,
@@ -466,11 +732,11 @@ def report_to_rows(report: ResearchReport) -> list[dict[str, str]]:
             "Category": item.category.strip(),
             "Key Details": item.key_details.strip(),
             "Pricing / Metrics": item.pricing_or_metrics.strip(),
-            "Notes": item.notes.strip(),
+            "Notes": item.notes.strip() if item.notes else "—",
             "Entity Type": item.entity_type.strip(),
             "Confidence": item.confidence,
             "Evidence Quote": item.evidence_quote.strip(),
-            "Source URL": str(item.source_url),
+            "Source URL": str(item.source_url) if item.source_url is not None else "",
         }
         for item in report.items
     ]

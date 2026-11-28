@@ -27,17 +27,18 @@ def validate_export_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
                 if raw_metrics is not None
                 else "Not found in retrieved sources"
             )
+            raw_url = str(row.get("Source URL") or "").strip()
             item = ResearchItem.model_validate(
                 {
                     "name": str(row.get("Name") or "").strip(),
                     "category": str(row.get("Category") or "General").strip(),
                     "key_details": str(row.get("Key Details") or "").strip(),
                     "pricing_or_metrics": pricing_val,
-                    "notes": str(row.get("Notes") or "").strip(),
+                    "notes": str(row.get("Notes") or "—").strip(),
                     "entity_type": str(row.get("Entity Type") or "Company").strip(),
                     "confidence": str(row.get("Confidence") or "Medium").strip(),
                     "evidence_quote": str(row.get("Evidence Quote") or "").strip(),
-                    "source_url": str(row.get("Source URL") or "").strip(),
+                    "source_url": raw_url if raw_url else None,
                 }
             )
         except Exception:
@@ -52,7 +53,7 @@ def validate_export_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
                 "Entity Type": item.entity_type.strip(),
                 "Confidence": item.confidence,
                 "Evidence Quote": item.evidence_quote.strip(),
-                "Source URL": str(item.source_url),
+                "Source URL": str(item.source_url) if item.source_url is not None else "",
             }
         )
     return validated

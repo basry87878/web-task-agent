@@ -298,8 +298,9 @@ class TestJobTruthUpgrades(unittest.TestCase):
 
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["Confidence"], "Low")
-        self.assertEqual(rows[0]["_source_status"], "domain_fallback")
-        self.assertIn("source_status=domain_fallback", rows[0]["Notes"])
+        self.assertEqual(rows[0]["Source URL"], "")
+        self.assertEqual(rows[0]["_source_status"], "unverified_or_root")
+        self.assertIn("Unverified or root-domain source", rows[0]["Notes"])
         self.assertEqual(len(audit_queries), 1)
         self.assertGreaterEqual(dropped_counter[0], 1)
 

@@ -1081,6 +1081,17 @@ code {
   color: #94a3b8;
 }
 
+.unverified-source-badge {
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #64748b;
+  background: var(--surface-subtle);
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  padding: 0.14rem 0.45rem;
+}
+
 @media (max-width: 720px) {
   .audit-grid {
     grid-template-columns: 1fr;

@@ -546,6 +546,70 @@ def build_bilingual_arabic_queries(prompt: str) -> list[str]:
     return list(dict.fromkeys(q.strip() for q in queries if len(q.strip()) >= 6))
 
 
+_ARCHIVE_OR_CATEGORY_PATH_RE = re.compile(
+    r"(?:^|/)(?:category|categories|tag|tags|page|archive|archives|author|authors|topics?|"
+    r"section|sections|search|feed|sitemap)(?:/|$)|^/(?:news|blog|articles|insights|press|reports)/?$",
+    re.IGNORECASE,
+)
+
+_NUMERIC_QUERY_RE = re.compile(
+    r"(?:\b(?:rank(?:ing|ed|s)?|top\s+\d+|largest|biggest|best[\s-]*selling|most\s+sold|"
+    r"sales|revenue|growth|market\s+share|share|pricing|price|prices|cost|costs|fee|fees|"
+    r"rate|rates|volume|units|value|worth|billion|million|margin|arr|mrr|funding|valuation|metrics?)\b|"
+    r"(?:مبيعات|نمو|حصه|حصة|سعر|اسعار|أسعار|اكبر|أكبر|الاكثر|الأكثر|ترتيب|حجم|ايرادات|إيرادات|قيمه|قيمة|سوق))",
+    re.IGNORECASE,
+)
+
+_TIME_PERIOD_RE = re.compile(
+    r"(?:\b(?:[hq][1-4]\s*20\d{2}|20\d{2}\s*[hq][1-4]|fy\s*['’]?\d{2,4}|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s.–\-—/]+(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s,]+)?20\d{2}|"
+    r"20(?:1\d|2\d|30)|"
+    r"(?:per\s+|/\s*)(?:mo(?:nth)?|yr|year|annual(?:ly)?|seat|user|employee|tx|transaction|quarter|day|week)|"
+    r"monthly|annual(?:ly)?|quarterly|ytd|yoy|mat|trailing\s+\d+\s+months?)\b|"
+    r"(?:النصف\s+(?:الاول|الأول|الثاني)|الربع\s+(?:الاول|الأول|الثاني|الثالث|الرابع)|"
+    r"(?:يناير|فبراير|مارس|ابريل|أبريل|مايو|يونيو|يوليو|اغسطس|أغسطس|سبتمبر|اكتوبر|أكتوبر|نوفمبر|ديسمبر)|"
+    r"شهري|سنوي|ربع\s+سنوي))",
+    re.IGNORECASE,
+)
+
+_GENERIC_ADVICE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:opportunity\s+to\s+(?:boost|grow|expand|increase|capture|target|improve)|"
+        r"boost\s+(?:marketing\s+)?campaigns?|monitor\s+supply\s+chain|track\s+inventory|"
+        r"focus\s+on\s+(?:expanding|marketing|digital|outreach|retention)|"
+        r"consider\s+(?:expanding|partnering|targeting|evaluating|adopting)|"
+        r"recommended\s+to|we\s+recommend|should\s+(?:leverage|focus|target|monitor|consider|explore)|"
+        r"great\s+fit\s+for|good\s+fit\s+for|strong\s+(?:outreach|growth)\s+(?:angle|potential|opportunity)|"
+        r"outreach\s+angle|worth\s+exploring|ideal\s+for\s+teams\s+looking|leverage\s+this\s+to|"
+        r"pitch\s+(?:them|this)|target\s+(?:this|for)\s+(?:account|outreach|campaign))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:فرص[هة]\s+(?:لتعزيز|للتوسع|لزيادة|لزياده|للنمو)|"
+        r"التركيز\s+عل[ىي]|متابع[هة]\s+(?:المخزون|السوق|سلاسل)|"
+        r"تعزيز\s+(?:الحملات|التسويق|المبيعات)|مراقب[هة]\s+(?:سلاسل|المخزون)|"
+        r"ي[ُ]?نصح\s+ب|استهداف\s+(?:العملاء|الشركات|السوق)|زيادة\s+الحملات)",
+        re.IGNORECASE,
+    ),
+)
+
+_MACRO_MARKET_NAME_RE = re.compile(
+    r"(?:\b(?:total\s+(?:[\w\s]{0,25})?market|overall\s+market|entire\s+market|market\s+total|"
+    r"industry\s+total|total\s+(?:pharma|drug|medicine|retail)\s+(?:sales|market|value)|"
+    r"national\s+market\s+summary|market\s+overview|financial\s+summary|growth\s+drivers)\b|"
+    r"(?:اجمالي\s+سوق|إجمالي\s+سوق|حجم\s+سوق\s+الدواء|السوق\s+الكلي|ملخص\s+السوق))",
+    re.IGNORECASE,
+)
+
+_DISTRIBUTOR_OR_COMPANY_RE = re.compile(
+    r"(?:\b(?:distributor|distribution|wholesaler|wholesale|pharmacy\s+chain|logistics\s+company|"
+    r"pharma\s+distributor|ibnsina|ibn\s*sina|united\s+company\s+of\s+pharmacists|ucp|multipharma|"
+    r"pharmaoverseas|pharma\s+overseas|holding\s+company|group\s+plc|inc\.|ltd\.|corp\.|gmbh)\b|"
+    r"(?:موزع|شرك[هة]\s+توزيع|توزيع\s+(?:الادويه|الأدوية|الدواء)|ابن\s*سينا|المتحد[هة]\s+للصيادل[هة]|فارما\s+اوفرسيز))",
+    re.IGNORECASE,
+)
+
+
 def is_homepage_or_root_url(url: str) -> bool:
     """Return True if the URL points only to a root domain or trivial homepage path."""
     if not isinstance(url, str) or not url.strip():
@@ -558,6 +622,330 @@ def is_homepage_or_root_url(url: str) -> bool:
         return False
     path = (parsed.path or "").rstrip("/").lower()
     return path in _HOMEPAGE_TRIVIAL_PATHS
+
+
+def is_root_or_archive_url(url: str) -> bool:
+    """Return True if URL is a bare root homepage OR a category/archive/pagination listing page."""
+    if is_homepage_or_root_url(url):
+        return True
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return True
+    path = (parsed.path or "").lower()
+    if _ARCHIVE_OR_CATEGORY_PATH_RE.search(path):
+        return True
+    return False
+
+
+def filter_deep_article_urls(hits: list) -> list:
+    """
+    Filter out root homepages and archive/category URLs from search results whenever
+    at least one deep article/content URL exists.
+    """
+    if not hits:
+        return []
+    deep: list = []
+    for hit in hits:
+        url = hit.get("url", "") if isinstance(hit, dict) else getattr(hit, "url", "")
+        if isinstance(url, str) and is_safe_http_url(url) and not is_root_or_archive_url(url):
+            deep.append(hit)
+    return deep if deep else list(hits)
+
+
+def query_expects_numeric_metrics(prompt: str) -> bool:
+    """Return True when the user query asks for rankings, sales, growth, market share, or pricing."""
+    if not prompt or not isinstance(prompt, str):
+        return False
+    norm = normalize_multilingual_text(prompt)
+    return bool(_NUMERIC_QUERY_RE.search(prompt) or _NUMERIC_QUERY_RE.search(norm))
+
+
+def has_time_period_in_text(text: str) -> bool:
+    """Return True if text states an explicit time period, cadence, or year."""
+    if not text or not isinstance(text, str):
+        return False
+    norm = normalize_multilingual_text(text)
+    return bool(_TIME_PERIOD_RE.search(text) or _TIME_PERIOD_RE.search(norm))
+
+
+def extract_metric_numbers(text: str) -> list[str]:
+    """
+    Extract key numeric tokens from a pricing/metrics string (normalizing Arabic-Indic digits
+    and removing commas), ignoring standalone calendar years (2015-2030) and quarter/half markers
+    like H1/Q2 when verifying metric grounding.
+    """
+    if not text or not isinstance(text, str):
+        return []
+    norm = normalize_multilingual_text(text)
+    # Remove period markers like h1, q1..q4, fy26, fy2026 so period labels aren't treated as sales figures
+    stripped = re.sub(r"\b(?:[hq][1-4]|fy\s*['’]?\d{2,4})\b", " ", norm, flags=re.IGNORECASE)
+    raw_nums = re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?", stripped)
+    metric_nums: list[str] = []
+    for tok in raw_nums:
+        clean = tok.replace(",", "")
+        # Skip pure standalone 4-digit calendar years (e.g., 2024, 2025, 2026)
+        if re.fullmatch(r"20(?:1\d|2\d|30)", clean):
+            continue
+        if clean not in metric_nums:
+            metric_nums.append(clean)
+    return metric_nums
+
+
+def _number_matches_in_window(num_str: str, window_norm: str) -> bool:
+    """Match a numeric token (e.g., '2500' or '2.7' or '18') inside normalized text (handling commas/decimals)."""
+    if not num_str or not window_norm:
+        return False
+    # Check exact normalized digits with optional thousands commas in window
+    window_no_commas = re.sub(r"(?<=\d),(?=\d{3}\b)", "", window_norm)
+    if re.search(rf"(?<!\d){re.escape(num_str)}(?!\d)", window_no_commas):
+        return True
+    # Also handle float trailing zero equivalence: 2.0 -> 2, 16.50 -> 16.5
+    if "." in num_str:
+        trimmed = num_str.rstrip("0").rstrip(".")
+        if trimmed and re.search(rf"(?<!\d){re.escape(trimmed)}(?!\d)", window_no_commas):
+            return True
+    return False
+
+
+def verify_numbers_near_entity(
+    entity_name: str,
+    metrics_text: str,
+    source_text: str,
+    *,
+    window_chars: int = 300,
+) -> tuple[bool, list[str]]:
+    """
+    Prevent sidebar/snippet bleed: verify every key number in `metrics_text` actually appears
+    in `source_text` AND within `window_chars` (~300 chars) of an occurrence of `entity_name`
+    (after Arabic/German/English normalization).
+    Returns (is_grounded, failed_numbers).
+    """
+    nums = extract_metric_numbers(metrics_text)
+    if not nums:
+        return True, []
+    if not entity_name or not source_text:
+        return False, nums
+
+    haystack = normalize_multilingual_text(source_text)
+    if not haystack:
+        return False, nums
+
+    # Collect all normalized entity name spans inside source_text
+    candidates: list[str] = []
+    full_norm = normalize_multilingual_text(entity_name)
+    if full_norm:
+        candidates.append(full_norm)
+    canon = canonical_entity_key(entity_name)
+    if canon and canon not in candidates:
+        candidates.append(canon)
+    head = re.split(r"[:\-–—/|]", full_norm)[0].strip()
+    head_clean = canonical_entity_key(head)
+    if len(head_clean) >= 3 and head_clean not in candidates:
+        candidates.append(head_clean)
+    # Also include individual distinctive entity tokens (>=4 chars) as fallback span anchors
+    for tok in re.findall(r"[a-z0-9\u0600-\u06FF]{4,}", canon):
+        if tok not in _STOPWORDS and tok not in candidates:
+            candidates.append(tok)
+
+    entity_spans: list[tuple[int, int]] = []
+    for cand in candidates:
+        if len(cand) < 2:
+            continue
+        pattern = re.escape(cand) if _ARABIC_CHAR_RE.search(cand) else rf"\b{re.escape(cand)}\b"
+        for m in re.finditer(pattern, haystack):
+            entity_spans.append((m.start(), m.end()))
+        if entity_spans:
+            break  # Prefer strongest (most specific) entity match spans first
+
+    if not entity_spans:
+        return False, nums
+
+    failed: list[str] = []
+    for num in nums:
+        found_near = False
+        for start, end in entity_spans:
+            w_start = max(0, start - window_chars)
+            w_end = min(len(haystack), end + window_chars)
+            if _number_matches_in_window(num, haystack[w_start:w_end]):
+                found_near = True
+                break
+        if not found_near:
+            failed.append(num)
+
+    return (len(failed) == 0), failed
+
+
+def enforce_numeric_metrics_and_period(
+    metrics: str,
+    *,
+    prompt: str,
+    source_text: str = "",
+    time_period: str = "",
+) -> tuple[str, bool, list[str]]:
+    """
+    Deterministic post-processor on `pricing_or_metrics`:
+      1. When query asks for rankings/sales/growth/share/pricing, reject qualitative filler lacking
+         any digit (`\\d`) -> overwrite with 'Not found in retrieved sources' & flag downgrade.
+      2. Require every numeric metric to include an explicit time period; if missing from both
+         metrics and time_period (or period isn't stated in source), append '(period not stated in source)'.
+    Returns (processed_metrics, should_cap_low_confidence, reasons).
+    """
+    reasons: list[str] = []
+    cleaned = " ".join((metrics or "").strip().split())
+    norm_cleaned = normalize_multilingual_text(cleaned)
+
+    if is_sparse_metric(cleaned):
+        return (cleaned or "Not found in retrieved sources"), False, reasons
+
+    has_digit = bool(re.search(r"\d", norm_cleaned))
+    if query_expects_numeric_metrics(prompt) and not has_digit:
+        reasons.append("Rejected qualitative filler in Pricing / Metrics (no numeric figure found)")
+        return "Not found in retrieved sources", True, reasons
+
+    if has_digit:
+        period_clean = " ".join((time_period or "").strip().split())
+        if not has_time_period_in_text(cleaned):
+            if period_clean and (not source_text or evidence_quote_supported(period_clean, source_text) or normalize_multilingual_text(period_clean) in normalize_multilingual_text(source_text)):
+                cleaned = f"{cleaned} ({period_clean})"
+            else:
+                if "(period not stated in source)" not in cleaned.lower():
+                    cleaned = f"{cleaned} (period not stated in source)"
+                reasons.append("Numeric metric missing explicit time period in source")
+
+    return cleaned[:250], False, reasons
+
+
+def classify_requested_entity_type(prompt: str) -> str:
+    """
+    Deterministically classify `requested_entity_type` from a user prompt (English or Arabic):
+    e.g., `drug_product`, `therapeutic_category`, `saas_tool`, `agency`, `company`, `brand`, `vendor`.
+    """
+    norm = normalize_multilingual_text(prompt or "")
+    if re.search(
+        r"(?:\b(?:therapeutic\s+categor(?:y|ies)|drug\s+class(?:es)?|treatment\s+categor(?:y|ies)|therapy\s+areas?)\b|"
+        r"(?:فئات\s+علاجيه|الفئات\s+العلاجيه|تصنيفات\s+دوائيه|المجموعات\s+العلاجيه))",
+        norm,
+    ):
+        return "therapeutic_category"
+    if re.search(
+        r"(?:\b(?:top\s+(?:\d+\s+)?(?:drugs?|medicines?|medications?|pharmaceutical\s+products?|rx\s+brands?|drug\s+brands?)|"
+        r"best[\s-]*selling\s+(?:drugs?|medicines?|brands?)|most\s+sold\s+(?:drugs?|medicines?))\b|"
+        r"(?:اكبر\s+(?:\d+\s+)?(?:الادويه|ادويه|الدواء|اصناف\s+دوائيه)|اكثر\s+(?:الادويه|ادويه)\s+مبيعا|افضل\s+الادويه|الادويه\s+الاكثر\s+مبيعا))",
+        norm,
+    ):
+        return "drug_product"
+    if re.search(r"\b(?:agenc(?:y|ies)|consultanc(?:y|ies)|firms?)\b", norm):
+        return "agency"
+    if re.search(
+        r"(?:\b(?:saas|software|platform(?:s)?|tool(?:s)?|api\s+provider(?:s)?|database(?:s)?|assistant(?:s)?|crm|erp|tms|wms)\b|"
+        r"(?:برمجيات|منصات|ادوات))",
+        norm,
+    ):
+        return "saas_tool"
+    if re.search(r"(?:\b(?:vendors?|suppliers?|providers?)\b|(?:موردين|مورد|مزودين))", norm):
+        return "vendor"
+    if re.search(r"(?:\b(?:brands?|consumer\s+brands?)\b|(?:علامات\s+تجاريه|ماركات))", norm):
+        return "brand"
+    return "company"
+
+
+def is_off_type_entity(
+    name: str,
+    category: str,
+    entity_type: str,
+    requested_entity_type: str,
+) -> tuple[bool, str | None]:
+    """
+    Deterministically detect rows that violate `requested_entity_type`, including:
+      - Macro total-market summary rows (e.g., 'Total Egypt Pharma Market', 'إجمالي سوق الدواء')
+      - Distributors / wholesalers / companies mixed into a 'drug_product' table
+      - Clear taxonomy mismatches between row `entity_type` and `requested_entity_type`
+    Returns (is_off_type, drop_reason_kind: 'macro_market_total' | 'off_type_entity' | None).
+    """
+    req = (requested_entity_type or "").strip().lower()
+    if not req:
+        return False, None
+
+    combined_name = normalize_multilingual_text(f"{name} {category}")
+    et_norm = normalize_multilingual_text(entity_type or "")
+
+    # 1. Macro market totals never belong as rows in entity/product/company tables
+    if _MACRO_MARKET_NAME_RE.search(name or "") or _MACRO_MARKET_NAME_RE.search(combined_name) or et_norm in (
+        "market_total",
+        "market total",
+        "total market",
+        "macro_market",
+        "macro market",
+        "market summary",
+        "summary",
+    ):
+        return True, "macro_market_total"
+
+    # 2. Strict drug_product enforcement: drop distributors, wholesalers, companies, and therapeutic categories
+    if req == "drug_product":
+        if _DISTRIBUTOR_OR_COMPANY_RE.search(name or "") or _DISTRIBUTOR_OR_COMPANY_RE.search(category or ""):
+            return True, "off_type_entity"
+        if any(
+            bad in et_norm
+            for bad in ("distributor", "wholesaler", "company", "manufacturer", "agency", "category", "market", "موزع", "شركه")
+        ):
+            return True, "off_type_entity"
+
+    # 3. Strict therapeutic_category enforcement: drop individual companies/distributors
+    if req == "therapeutic_category":
+        if _DISTRIBUTOR_OR_COMPANY_RE.search(name or "") or any(
+            bad in et_norm for bad in ("distributor", "company", "manufacturer", "agency", "vendor", "شركه", "موزع")
+        ):
+            return True, "off_type_entity"
+
+    # 4. Strict saas_tool / company / vendor / agency: drop explicit distributor/market_total if labelled market
+    if req in ("saas_tool", "company", "vendor", "agency", "brand"):
+        if et_norm in ("therapeutic_category", "therapeutic category", "drug_product"):
+            return True, "off_type_entity"
+
+    return False, None
+
+
+def sanitize_source_notes(
+    notes: str,
+    *,
+    time_period: str = "",
+    scope_caveat: str = "",
+) -> str:
+    """
+    Repurpose `Notes` strictly as 'Source Period & Caveats':
+      - Strip any sentence/clause containing generic consultant advice or outreach recommendations
+        (English & Arabic).
+      - Preserve only concrete time-period info, scope caveats, or source-backed notes.
+      - Return '—' when no source-backed caveat or period remains.
+    """
+    parts: list[str] = []
+    raw = " ".join((notes or "").strip().split())
+    if raw and raw not in ("-", "—", "N/A", "n/a", "Verified source", "Verified web source"):
+        # Split into clauses/sentences and drop any clause containing generic advice patterns
+        clauses = re.split(r"(?<=[.!?;؛])\s+|\s+\|\s+", raw)
+        kept = [
+            c.strip()
+            for c in clauses
+            if c.strip() and not any(pat.search(c) or pat.search(normalize_multilingual_text(c)) for pat in _GENERIC_ADVICE_PATTERNS)
+        ]
+        if kept:
+            parts.append(" ".join(kept))
+
+    if time_period and time_period.strip():
+        tp = time_period.strip()
+        joined_so_far = " ".join(parts).lower()
+        if tp.lower() not in joined_so_far:
+            parts.insert(0, f"Period: {tp}")
+
+    if scope_caveat and scope_caveat.strip():
+        sc = scope_caveat.strip()
+        if sc.lower() not in " ".join(parts).lower():
+            parts.append(sc)
+
+    result = " | ".join(p for p in parts if p).strip()
+    return result[:400] if result else "—"
 
 
 def has_concrete_metric(pricing_or_metrics: str) -> bool:

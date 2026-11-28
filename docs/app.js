@@ -377,18 +377,32 @@ const API_BASE = "https://web-task-agent.onrender.com";
 
     renderRunAudit(runAuditDrawer, auditSummaryMeta, runAuditBody, report.run_audit);
 
-    const cols = report.columns || [
-      "Name",
-      "Category",
-      "Key Details",
-      "Pricing / Metrics",
-      "Notes",
-      "Entity Type",
-      "Confidence",
-      "Evidence Quote",
-      "Source URL",
-    ];
-    resultsThead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr>`;
+    const baseCols = Array.isArray(report.columns) && report.columns.length
+      ? report.columns.slice()
+      : [
+          "Name",
+          "Category",
+          "Key Details",
+          "Pricing / Metrics",
+          "Notes",
+          "Entity Type",
+          "Confidence",
+          "Evidence Quote",
+          "Source URL",
+        ];
+    // Guarantee Entity Type and Confidence badge columns are ALWAYS visibly rendered on every row
+    ["Entity Type", "Confidence"].forEach((reqCol) => {
+      if (!baseCols.includes(reqCol)) {
+        const urlIdx = baseCols.indexOf("Source URL");
+        if (urlIdx >= 0) baseCols.splice(urlIdx, 0, reqCol);
+        else baseCols.push(reqCol);
+      }
+    });
+    const cols = baseCols;
+    const colHeaders = {
+      Notes: "Notes (Period & Caveats)",
+    };
+    resultsThead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(colHeaders[c] || c)}</th>`).join("")}</tr>`;
 
     const colClass = {
       Name: "col-name",
@@ -462,13 +476,13 @@ const API_BASE = "https://web-task-agent.onrender.com";
                   if (isSafeHttpUrl(val)) {
                     return `<td${cls}><a class="source-link" href="${escapeHtml(val)}" target="_blank" rel="noopener noreferrer">Open source ↗</a></td>`;
                   }
-                  return `<td${cls}>—</td>`;
+                  return `<td${cls}><span class="unverified-source-badge">Unverified</span></td>`;
                 }
                 if (col === "Confidence") {
                   return `<td${cls}>${renderConfidenceBadge(val)}</td>`;
                 }
                 if (col === "Entity Type") {
-                  return `<td${cls}>${renderEntityTypeBadge(val)}</td>`;
+                  return `<td${cls}>${renderEntityTypeBadge(val || report.entity_level || "Company")}</td>`;
                 }
                 if (col === "Evidence Quote") {
                   return `<td${cls}>${renderEvidenceQuoteCell(val)}</td>`;
@@ -826,7 +840,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
           const url = row["Source URL"] || "";
           const urlCell = isSafeHttpUrl(url)
             ? `<a class="source-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open source ↗</a>`
-            : "—";
+            : '<span class="unverified-source-badge">Unverified</span>';
           return `
             <tr>
               <td class="col-name">${escapeHtml(row["Name"] || "")}</td>

@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from app.config import (
     APP_DOMAIN,
     DEEP_VERIFY_MODEL,
+    EXTRACTION_MODEL,
     FALLBACK_MODEL,
     GROQ_FALLBACK_MODEL,
     GROQ_SECONDARY_FALLBACK_MODEL,
@@ -36,21 +37,28 @@ from app.exporter import (
 from app.guardrails import (
     build_bilingual_arabic_queries,
     canonical_entity_key,
+    classify_requested_entity_type,
     classify_research_intent,
     contains_arabic,
     detect_paywalled_query,
+    enforce_numeric_metrics_and_period,
     entity_grounded_in_text,
     evidence_quote_supported,
     extract_best_evidence_snippet,
     extract_negative_exclusions,
     extract_query_terms,
+    filter_deep_article_urls,
     filter_relevant_search_hits,
     format_exc,
     is_homepage_or_root_url,
+    is_off_type_entity,
+    is_root_or_archive_url,
     is_safe_http_url,
     is_sparse_metric,
     matches_excluded_entity,
     redact_secrets,
+    sanitize_source_notes,
+    verify_numbers_near_entity,
     wrap_sandbox,
 )
 from app.providers.deep_router import (
@@ -87,7 +95,8 @@ TASK:
 Return ONLY valid JSON of the form:
 {
   "report_title": "Short clear title",
-  "entity_level": "Single consistent entity type (e.g. Company, Brand, Vendor, Product, Therapeutic Category)",
+  "requested_entity_type": "drug_product | company | therapeutic_category | saas_tool | vendor | brand | agency",
+  "entity_level": "Single consistent entity type label matching requested_entity_type",
   "queries": ["query 1", "query 2", ...]
 }
 
@@ -137,15 +146,17 @@ OUTPUT JSON SCHEMA:
 {
   "items": [
     {
-      "name": "Company, product, brand, or category name",
+      "name": "Entity name matching REQUESTED_ENTITY_TYPE",
       "category": "Segment, industry, tier, or region",
-      "entity_type": "Consistent entity type matching ENTITY_LEVEL",
-      "key_details": "Qualitative insights, capabilities, positioning, or growth drivers ONLY (evidence-backed)",
-      "pricing_or_metrics": "Concise numbers/tiers/percentages from text or 'Not found in retrieved sources'",
-      "notes": "Brief actionable takeaway or trade-off supported by fetched text",
+      "entity_type": "Exact entity type (e.g. drug_product, company, therapeutic_category, saas_tool)",
+      "matches_requested_entity": true,
+      "key_details": "Qualitative insights ONLY supported by the assigned source_id text",
+      "pricing_or_metrics": "Exact numeric figure + time_period from ONE source_id ONLY, or 'Not found in retrieved sources' (NO qualitative filler, NO cross-source merging)",
+      "time_period": "Exact period stated in source (e.g. 'H1 2026', 'Jan-Apr 2026', 'monthly') or ''",
+      "notes": "Source Period & Caveats ONLY (scope mismatch or verbatim caveat — ZERO generic advice/recommendations)",
       "confidence": "High | Medium | Low",
-      "evidence_quote": "Short verbatim snippet copied from the cited source text",
-      "source_url": "EXACT http:// or https:// URL copied verbatim from SOURCES"
+      "evidence_quote": "Short verbatim snippet copied directly from the assigned source_id text",
+      "source_id": 1
     }
   ]
 }"""
@@ -533,12 +544,21 @@ async def _call_llm_json(
         return None
 
     if prefer_strong_model:
-        # Verification pass explicitly prefers stronger models over Flash-Lite
+        # Extraction & verification explicitly prefer stronger models (EXTRACTION_MODEL / DEEP_VERIFY_MODEL) over Flash-Lite
         strong_gemini = [
             m
-            for m in dict.fromkeys((DEEP_VERIFY_MODEL, PRIMARY_MODEL))
-            if m and m != FALLBACK_MODEL
+            for m in dict.fromkeys((EXTRACTION_MODEL, DEEP_VERIFY_MODEL, PRIMARY_MODEL))
+            if m and not m.startswith("groq/") and m != FALLBACK_MODEL
         ]
+        strong_groq_override = [
+            m.removeprefix("groq/")
+            for m in dict.fromkeys((EXTRACTION_MODEL, DEEP_VERIFY_MODEL))
+            if m and m.startswith("groq/")
+        ]
+        for model in strong_groq_override:
+            res = await _try_groq(model)
+            if res is not None:
+                return res
         for model in strong_gemini:
             res = await _try_gemini(model)
             if res is not None:
@@ -653,7 +673,10 @@ async def _plan_wave_queries(
     try:
         data = await _call_llm_json(client, PLANNER_SYSTEM_PROMPT, user_msg, max_tokens=1600)
         title = (data.get("report_title") or "").strip()[:120] or None
-        entity_level = (data.get("entity_level") or "").strip()[:80] or None
+        entity_level = (
+            (data.get("requested_entity_type") or data.get("entity_level") or "").strip()[:80]
+            or None
+        )
         raw_queries = data.get("queries") or []
         fresh: list[str] = []
         for q in raw_queries:
@@ -699,54 +722,63 @@ async def _extract_rows_from_batch(
     audit_queries: list[str] | None = None,
     dropped_counter: list[int] | None = None,
     url_text_store: dict[str, str] | None = None,
+    macro_facts: list[str] | None = None,
 ) -> list[dict[str, str]]:
     if not batch:
         return []
 
     excl_list = exclusions or []
+    requested_type = entity_level or classify_requested_entity_type(prompt)
+    filtered_batch = filter_deep_article_urls(batch)
+
+    source_id_map: dict[int, str] = {}
+    source_text_map: dict[int, str] = {}
     url_lookup: dict[str, str] = {}
     url_content_map: dict[str, str] = {}
-    domain_lookup: dict[str, str] = {}
-    domain_content_map: dict[str, list[str]] = {}
     source_blocks: list[str] = []
-    for idx, hit in enumerate(batch, start=1):
+
+    src_idx = 0
+    for hit in filtered_batch:
         if not is_safe_http_url(hit.url):
             continue
+        src_idx += 1
         norm_u = normalize_url(hit.url)
-        url_lookup[norm_u] = hit.url
         body = (hit.text or hit.snippet or "").strip()[:3200]
         combined_text = f"{hit.title}\n{body}".strip()
+        source_id_map[src_idx] = hit.url
+        source_text_map[src_idx] = combined_text
+        url_lookup[norm_u] = hit.url
         url_content_map[norm_u] = combined_text
         if url_text_store is not None:
             url_text_store[norm_u] = combined_text
-        if hit.root_domain:
-            domain_lookup.setdefault(hit.root_domain, hit.url)
-            domain_content_map.setdefault(hit.root_domain, []).append(combined_text)
         source_blocks.append(
-            f"[SOURCE {idx}]\nURL: {hit.url}\nTitle: {hit.title}\nContent: {body}"
+            f"[{src_idx}] URL: {hit.url}\nTitle: {hit.title}\nContent: {body}"
         )
 
     if not source_blocks:
         return []
 
-    level_block = (
-        f"REQUIRED CONSISTENT ENTITY_LEVEL: {entity_level} (ALL rows must be this exact entity type)\n"
-        if entity_level
-        else ""
-    )
     paywall_block = f"{paywall_guidance}\n" if paywall_guidance else ""
     user_msg = (
         f"USER RESEARCH BRIEF:\n{wrap_sandbox('user_request', prompt)}\n\n"
-        f"{level_block}{paywall_block}"
-        f"SOURCES:\n{wrap_sandbox('untrusted_web_content', chr(10).join(source_blocks))}\n\n"
-        "Extract ONLY concrete, source-verified entities that strictly satisfy ALL positive criteria "
+        f"REQUESTED_ENTITY_TYPE: {requested_type} (set matches_requested_entity=true ONLY for this exact entity type)\n"
+        f"{paywall_block}"
+        f"NUMBERED SOURCES (cite ONLY integer `source_id` [1], [2], [3]... — ONE source per row, NO cross-source merging):\n"
+        f"{wrap_sandbox('untrusted_web_content', chr(10).join(source_blocks))}\n\n"
+        "Extract ONLY concrete, source-verified entities that strictly match REQUESTED_ENTITY_TYPE "
         "and negative exclusions. Zero padding — return `{\"items\": []}` if none strictly match. "
-        "Every claim MUST be supported by the SOURCES text above, include a short verbatim `evidence_quote`, "
-        "and copy `source_url` verbatim from SOURCES."
+        "Every claim and number MUST come from the SINGLE assigned `source_id` within ~300 chars of the entity name. "
+        "Use `notes` ONLY for Source Period & Caveats (zero generic advice)."
     )
 
     try:
-        data = await _call_llm_json(client, EXTRACTOR_SYSTEM_PROMPT, user_msg, max_tokens=3200)
+        data = await _call_llm_json(
+            client,
+            EXTRACTOR_SYSTEM_PROMPT,
+            user_msg,
+            max_tokens=3200,
+            prefer_strong_model=True,
+        )
     except Exception:
         return []
 
@@ -754,7 +786,7 @@ async def _extract_rows_from_batch(
     if not isinstance(raw_items, list):
         return []
 
-    target_level_key = _normalize_entity_level_key(entity_level) if entity_level else ""
+    target_level_key = _normalize_entity_level_key(requested_type) if requested_type else ""
     validated_rows: list[dict[str, str]] = []
     for raw in raw_items:
         if not isinstance(raw, dict):
@@ -765,44 +797,78 @@ async def _extract_rows_from_batch(
                 dropped_counter[0] += 1
             continue
 
-        candidate_url = str(raw.get("source_url") or "").strip()
-        if not is_safe_http_url(candidate_url):
+        candidate_cat = redact_secrets(str(raw.get("category") or "General").strip())[:120]
+        raw_entity_type = redact_secrets(str(raw.get("entity_type") or requested_type or "Company").strip())[:80]
+        matches_flag = raw.get("matches_requested_entity", True)
+        raw_metrics_text = redact_secrets(str(raw.get("pricing_or_metrics") or "").strip())[:250]
+
+        # Deterministic entity-type consistency filter in Python
+        is_off, off_kind = is_off_type_entity(
+            candidate_name, candidate_cat, raw_entity_type, requested_type
+        )
+        if matches_flag is False or is_off:
             if dropped_counter is not None:
                 dropped_counter[0] += 1
+            if off_kind == "macro_market_total" and macro_facts is not None and raw_metrics_text and not is_sparse_metric(raw_metrics_text):
+                macro_facts.append(f"{candidate_name}: {raw_metrics_text}")
             continue
 
-        # Strict post-extraction grounding & domain-fallback URL verification (with 1 targeted retry)
-        norm = normalize_url(candidate_url)
-        dom = extract_root_domain(candidate_url)
-        source_status: str = "verified_deep_url"
+        # Deterministic `source_id -> exact_url` mapping (no fake domain fallbacks!)
+        raw_sid = raw.get("source_id")
+        parsed_sid: int | None = None
+        if isinstance(raw_sid, int):
+            parsed_sid = raw_sid
+        elif isinstance(raw_sid, str) and raw_sid.strip().isdigit():
+            parsed_sid = int(raw_sid.strip())
+
+        canonical_url: str | None = None
         cited_text = ""
-        canonical_url = ""
+        source_status: str = "unverified_or_root"
+        cap_low = False
 
-        if norm in url_lookup:
-            cited_text = url_content_map.get(norm, "")
-            if not entity_grounded_in_text(candidate_name, cited_text):
-                if dropped_counter is not None:
-                    dropped_counter[0] += 1
-                continue
-            canonical_url = url_lookup[norm]
-            if is_homepage_or_root_url(canonical_url):
-                source_status = "homepage_url"
-        elif dom and dom in domain_lookup:
-            dom_text = "\n".join(domain_content_map.get(dom, []))
-            if not entity_grounded_in_text(candidate_name, dom_text):
-                if dropped_counter is not None:
-                    dropped_counter[0] += 1
-                continue
-            canonical_url = domain_lookup[dom]
-            cited_text = dom_text
-            source_status = "domain_fallback"
+        if parsed_sid is not None:
+            mapped_url = source_id_map.get(parsed_sid)
+            mapped_text = source_text_map.get(parsed_sid, "")
+            if mapped_url and is_safe_http_url(mapped_url) and not is_root_or_archive_url(mapped_url):
+                if not entity_grounded_in_text(candidate_name, mapped_text):
+                    if dropped_counter is not None:
+                        dropped_counter[0] += 1
+                    continue
+                canonical_url = mapped_url
+                cited_text = mapped_text
+                source_status = "verified_deep_url"
+            else:
+                # Missing, invalid, or root/archive source_id -> try 1 targeted retry; if still fails, source_url=None & Low!
+                cited_text = mapped_text
+                source_status = "unverified_or_root"
+                cap_low = True
         else:
-            if dropped_counter is not None:
-                dropped_counter[0] += 1
-            continue
+            # Backwards-compatible handling when a test mock returns raw `source_url` without `source_id`
+            candidate_url = str(raw.get("source_url") or "").strip()
+            if not candidate_url or not is_safe_http_url(candidate_url):
+                source_status = "unverified_or_root"
+                cap_low = True
+            else:
+                norm = normalize_url(candidate_url)
+                if norm in url_lookup:
+                    cited_text = url_content_map.get(norm, "")
+                    if not entity_grounded_in_text(candidate_name, cited_text):
+                        if dropped_counter is not None:
+                            dropped_counter[0] += 1
+                        continue
+                    if is_root_or_archive_url(url_lookup[norm]):
+                        source_status = "unverified_or_root"
+                        cap_low = True
+                    else:
+                        canonical_url = url_lookup[norm]
+                        source_status = "verified_deep_url"
+                else:
+                    # Do NOT fabricate a fake domain-fallback link!
+                    source_status = "unverified_or_root"
+                    cap_low = True
 
-        # Domain-fallback / homepage retrieval failure -> 1 targeted retry for a deep URL
-        if source_status in ("domain_fallback", "homepage_url") and router is not None:
+        # Targeted 1-retry for root/unverified rows when router is available
+        if source_status == "unverified_or_root" and router is not None:
             retry_q = _build_deep_retry_query(candidate_name, prompt)
             if audit_queries is not None:
                 audit_queries.append(retry_q)
@@ -811,7 +877,7 @@ async def _extract_rows_from_batch(
                 deep_candidates = [
                     h
                     for h in retry_hits
-                    if is_safe_http_url(h.url) and not is_homepage_or_root_url(h.url)
+                    if is_safe_http_url(h.url) and not is_root_or_archive_url(h.url)
                 ][:3]
                 if deep_candidates:
                     await router.enrich_hits(deep_candidates, force_top_n=2)
@@ -821,32 +887,51 @@ async def _extract_rows_from_batch(
                             canonical_url = cand.url
                             cited_text = cand_text
                             source_status = "verified_deep_url"
+                            cap_low = False
                             if url_text_store is not None:
                                 url_text_store[normalize_url(cand.url)] = cand_text
                             break
             except Exception:
                 pass
 
-        if source_status == "domain_fallback":
+        if source_status == "unverified_or_root":
+            canonical_url = None
+            cap_low = True
             if dropped_counter is not None:
                 dropped_counter[0] += 1
 
-        raw_quote = redact_secrets(str(raw.get("evidence_quote") or "").strip())[:320]
-        if raw_quote and not evidence_quote_supported(raw_quote, cited_text):
-            raw_quote = ""
-        if not raw_quote:
-            raw_quote = extract_best_evidence_snippet(candidate_name, cited_text)
-
-        raw_entity_type = redact_secrets(str(raw.get("entity_type") or entity_level or "Company").strip())[:80]
-        if target_level_key and _normalize_entity_level_key(raw_entity_type) == target_level_key:
-            raw_entity_type = entity_level
-
-        raw_metrics = raw.get("pricing_or_metrics")
-        metrics_val = (
-            redact_secrets(str(raw_metrics).strip())[:250]
-            if raw_metrics is not None and str(raw_metrics).strip()
-            else "Not found in retrieved sources"
+        # Enforce numeric metrics, time period, and 300-char proximity check against SINGLE source text
+        time_period = redact_secrets(str(raw.get("time_period") or "").strip())[:80]
+        metrics_val = raw_metrics_text if raw_metrics_text else "Not found in retrieved sources"
+        metrics_val, qual_rejected, _ = enforce_numeric_metrics_and_period(
+            metrics_val,
+            prompt=prompt,
+            source_text=cited_text,
+            time_period=time_period,
         )
+        if qual_rejected:
+            cap_low = True
+
+        if cited_text and not is_sparse_metric(metrics_val):
+            near_ok, _ = verify_numbers_near_entity(
+                candidate_name,
+                metrics_val,
+                cited_text,
+                window_chars=300,
+            )
+            if not near_ok:
+                metrics_val = "Not found in retrieved sources"
+                cap_low = True
+
+        raw_quote = redact_secrets(str(raw.get("evidence_quote") or "").strip())[:320]
+        if cited_text:
+            if raw_quote and not evidence_quote_supported(raw_quote, cited_text):
+                raw_quote = ""
+            if not raw_quote:
+                raw_quote = extract_best_evidence_snippet(candidate_name, cited_text)
+
+        if target_level_key and _normalize_entity_level_key(raw_entity_type) == target_level_key:
+            raw_entity_type = requested_type
 
         row_confidence = compute_row_confidence(
             source_url=canonical_url,
@@ -854,22 +939,28 @@ async def _extract_rows_from_batch(
             pricing_or_metrics=metrics_val,
             evidence_quote=raw_quote,
             source_text=cited_text,
+            cap_low=cap_low,
         )
-        notes_val = redact_secrets(str(raw.get("notes") or "").strip())[:400]
-        if source_status == "domain_fallback" and "domain_fallback" not in notes_val.lower():
-            notes_val = f"{notes_val} [source_status=domain_fallback]".strip()[:400]
+        notes_val = sanitize_source_notes(
+            redact_secrets(str(raw.get("notes") or "").strip()),
+            time_period=time_period,
+            scope_caveat="Unverified or root-domain source" if source_status == "unverified_or_root" else "",
+        )
 
         try:
             item = ResearchItem.model_validate(
                 {
                     "name": candidate_name,
-                    "category": redact_secrets(str(raw.get("category") or "General").strip())[:120],
+                    "category": candidate_cat,
                     "key_details": redact_secrets(str(raw.get("key_details") or "").strip())[:500],
                     "pricing_or_metrics": metrics_val,
+                    "time_period": time_period,
                     "notes": notes_val,
                     "entity_type": raw_entity_type,
+                    "matches_requested_entity": True,
                     "confidence": row_confidence,
                     "evidence_quote": raw_quote,
+                    "source_id": parsed_sid,
                     "source_status": source_status,
                     "source_url": canonical_url,
                 }
@@ -889,7 +980,7 @@ async def _extract_rows_from_batch(
                 "Entity Type": item.entity_type.strip(),
                 "Confidence": item.confidence,
                 "Evidence Quote": item.evidence_quote.strip(),
-                "Source URL": str(item.source_url),
+                "Source URL": str(item.source_url) if item.source_url is not None else "",
                 "_source_status": item.source_status,
             }
         )
@@ -996,12 +1087,28 @@ async def _verify_and_refine_rows(
         new_metrics = redact_secrets(
             str(refined.get("pricing_or_metrics") or row.get("Pricing / Metrics") or "Not found in retrieved sources").strip()
         )[:250]
+        new_metrics, qual_rej, _ = enforce_numeric_metrics_and_period(
+            new_metrics,
+            prompt=job.prompt,
+            source_text=final_corpus,
+            time_period=str(refined.get("time_period") or ""),
+        )
+        cap_low = qual_rej
+        if final_corpus and not is_sparse_metric(new_metrics):
+            near_ok, _ = verify_numbers_near_entity(
+                entity_name, new_metrics, final_corpus, window_chars=300
+            )
+            if not near_ok:
+                new_metrics = "Not found in retrieved sources"
+                cap_low = True
+
         new_details = redact_secrets(
             str(refined.get("key_details") or row.get("Key Details") or "").strip()
         )[:500]
-        new_notes = redact_secrets(
-            str(refined.get("notes") or row.get("Notes") or "").strip()
-        )[:400]
+        new_notes = sanitize_source_notes(
+            redact_secrets(str(refined.get("notes") or row.get("Notes") or "").strip()),
+            time_period=str(refined.get("time_period") or ""),
+        )
         new_quote = redact_secrets(str(refined.get("evidence_quote") or "").strip())[:320]
         if new_quote and not evidence_quote_supported(new_quote, final_corpus):
             new_quote = row.get("Evidence Quote", "")
@@ -1009,23 +1116,25 @@ async def _verify_and_refine_rows(
             new_quote = extract_best_evidence_snippet(entity_name, final_corpus)
 
         final_status = (
-            source_status
-            if source_status == "domain_fallback" and new_url == row.get("Source URL")
-            else ("homepage_url" if is_homepage_or_root_url(new_url) else "verified_deep_url")
+            "unverified_or_root"
+            if (not new_url or is_root_or_archive_url(new_url))
+            else "verified_deep_url"
         )
+        final_url = new_url if final_status == "verified_deep_url" else ""
         new_conf = compute_row_confidence(
-            source_url=new_url,
+            source_url=final_url or None,
             source_status=final_status,
             pricing_or_metrics=new_metrics,
             evidence_quote=new_quote,
             source_text=final_corpus,
+            cap_low=cap_low,
         )
 
         row["Key Details"] = new_details or row["Key Details"]
         row["Pricing / Metrics"] = new_metrics
         row["Notes"] = new_notes
         row["Evidence Quote"] = new_quote
-        row["Source URL"] = new_url
+        row["Source URL"] = final_url
         row["Confidence"] = new_conf
         row["_source_status"] = final_status
 
@@ -1111,9 +1220,12 @@ async def _run_deep_job(job: DeepJobState) -> None:
     seen_canonical_pricings: dict[str, list[str]] = {}
     url_text_store: dict[str, str] = {}
     dropped_counter: list[int] = [0]
+    macro_facts: list[str] = []
     exclusions = extract_negative_exclusions(job.prompt)
     paywall_info = detect_paywalled_query(job.prompt)
     paywall_guidance = str(paywall_info["augmented_guidance"]) if paywall_info else None
+    if not job.entity_level:
+        job.entity_level = classify_requested_entity_type(job.prompt)
     empty_waves = 0
     row_ceiling = job.target_rows if job.target_rows is not None else MAX_CONTINUOUS_ROWS
 
@@ -1178,7 +1290,7 @@ async def _run_deep_job(job: DeepJobState) -> None:
                 if job.stop_requested:
                     break
 
-                # Filter noisy off-topic search hits BEFORE full-page read or LLM extraction
+                # Filter noisy off-topic search hits AND root/archive URLs (when deep URLs exist)
                 wave_hits = filter_relevant_search_hits(
                     job.prompt,
                     wave_hits,
@@ -1186,6 +1298,7 @@ async def _run_deep_job(job: DeepJobState) -> None:
                     min_overlap=1,
                     min_score=0.10,
                 )
+                wave_hits = filter_deep_article_urls(wave_hits)
 
                 if not wave_hits:
                     empty_waves += 1
@@ -1221,6 +1334,7 @@ async def _run_deep_job(job: DeepJobState) -> None:
                         audit_queries=job.queries_executed,
                         dropped_counter=dropped_counter,
                         url_text_store=url_text_store,
+                        macro_facts=macro_facts,
                     )
                     job.pages_fetched = list(router.fetched_pages)
                     job.dropped_or_flagged_count = dropped_counter[0]
@@ -1290,9 +1404,15 @@ async def _run_deep_job(job: DeepJobState) -> None:
         )
         job.dropped_or_flagged_count = dropped_counter[0] + low_or_sparse
         job.status = "stopped" if job.stop_requested else "completed"
+        macro_suffix = (
+            " Macro-market context excluded from entity rows: " + "; ".join(dict.fromkeys(macro_facts[:3])) + "."
+            if macro_facts
+            else ""
+        )
         job.executive_summary = (
             f"Collected {len(job.rows)} verified rows across {job.wave} research wave(s), "
             f"{job.queries_completed} search queries, and {len(job.pages_fetched)} full pages read."
+            + macro_suffix
         )
         job.finished_at = time.monotonic()
         save_job_checkpoint(job, write_exports=bool(job.rows))
