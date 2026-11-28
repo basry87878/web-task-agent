@@ -892,7 +892,7 @@ code {
 .col-quote { min-width: 210px; }
 .col-url { min-width: 115px; white-space: nowrap; }
 
-/* Data Limitation Notice Banner */
+/* Data Limitation Notice & Sparse-Result Handoff Banner */
 .banner-limitation {
   background: var(--surface);
   border: 1px solid var(--border-strong);
@@ -900,6 +900,38 @@ code {
   margin-bottom: 0.85rem;
   font-size: 0.86rem;
   line-height: 1.5;
+}
+
+.banner-handoff {
+  background: rgba(37, 99, 235, 0.05);
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  color: var(--navy);
+  margin-bottom: 0.85rem;
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
+.handoff-deep-link {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 700;
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.handoff-deep-link:hover {
+  color: var(--accent-hover);
+}
+
+.audit-providers-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.75rem;
 }
 
 /* Collapsible Run Audit Drawer */

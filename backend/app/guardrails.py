@@ -579,22 +579,24 @@ _TIME_PERIOD_RE = re.compile(
 
 _GENERIC_ADVICE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:opportunity\s+to\s+(?:boost|grow|expand|increase|capture|target|improve)|"
+        r"\b(?:opportunity\s+to\b|"
         r"(?:strong\s+|great\s+|promising\s+)?(?:marketing|sales|commercial|growth)\s+opportunity|"
-        r"boost\s+(?:marketing\s+)?campaigns?|monitor\s+supply\s+chain|track\s+inventory|"
-        r"focus\s+on\s+(?:expanding|marketing|digital|outreach|retention)|"
+        r"boost\s+(?:marketing\s+)?campaigns?|monitor\s+supply(?:\s+chain)?|ensure\s+stock|track\s+inventory|"
+        r"focus\s+on\b|"
         r"consider\s+(?:expanding|partnering|targeting|evaluating|adopting)|"
-        r"recommended\s+to|we\s+recommend|should\s+(?:leverage|focus|target|monitor|consider|explore)|"
+        r"recommend(?:ed|s|ing)?\b|should\s+(?:leverage|focus|target|monitor|consider|explore|ensure)|"
         r"great\s+fit\s+for|good\s+fit\s+for|strong\s+(?:outreach|growth)\s+(?:angle|potential|opportunity)|"
         r"outreach\s+angle|worth\s+exploring|ideal\s+for\s+teams\s+looking|leverage\s+this\s+to|"
         r"pitch\s+(?:them|this)|target\s+(?:this|for)\s+(?:account|outreach|campaign))\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:فرص[هة]\s+(?:تسويقي[هة]|بيعي[هة]|تجاري[هة]|استثماري[هة]|قوي[هة]|كبير[هة]|لتعزيز|للتوسع|لزيادة|لزياده|للنمو|للدخول|للشراك[هة])|"
+        r"(?:فرص[هة]\s+(?:جيد[هة]|تسويقي[هة]|بيعي[هة]|تجاري[هة]|استثماري[هة]|قوي[هة]|كبير[هة]|لتعزيز|للتوسع|لزيادة|لزياده|للنمو|للدخول|للشراك[هة])|"
         r"التركيز\s+عل[ىي]|متابع[هة]\s+(?:المخزون|السوق|سلاسل|الطلب|المنافس)|"
+        r"اهميه\s+توجيه|أهمية\s+توجيه|يجب\s+(?:تامين|تأمين|التركيز|متابع[هة]|تعزيز|استهداف)|"
+        r"يستوجب\s+التنسيق|يتطلب\s+مراقب[هة]|قطاع\s+واعد|"
         r"تعزيز\s+(?:الحملات|التسويق|المبيعات|التواجد|الحضور)|مراقب[هة]\s+(?:سلاسل|المخزون|الاسعار|الأسعار)|"
-        r"ي[ُ]?نصح\s+ب|يوص[ىي]\s+ب|يجب\s+(?:التركيز|متابع[هة]|تعزيز|استهداف)|"
+        r"ي[ُ]?نصح\s+ب|يوص[ىي]\s+ب|"
         r"استهداف\s+(?:العملاء|الشركات|السوق|الصيدليات|الاطباء|الأطباء)|زيادة\s+الحملات|"
         r"ينافس\s+بقو[هة]|خيار\s+(?:ممتاز|جيد|مثالي))",
         re.IGNORECASE,
@@ -1260,6 +1262,45 @@ def sanitize_source_notes(
 
     result = " | ".join(p for p in parts if p).strip()
     return result[:400] if result else "—"
+
+
+def entity_type_matches_requested_standard(
+    entity_type: str,
+    requested_entity_type: str,
+    *,
+    name: str = "",
+    category: str = "",
+    source_url: str = "",
+) -> tuple[bool, str | None]:
+    """
+    Normal-Search strict enum & off-type filter.
+    Maps the strict StandardEntityType enum ('Drug / Product', 'Therapeutic Category', 'Company',
+    'Distributor', 'Market Total', 'Service / Tool', 'Other') against `requested_entity_type`.
+    Returns (matches, drop_reason: 'macro_market_total' | 'off_type_entity' | None).
+    """
+    et = " ".join((entity_type or "").strip().split())
+    req = (requested_entity_type or "").strip().lower()
+
+    if et == "Market Total":
+        return False, "macro_market_total"
+
+    is_off, kind = is_off_type_entity(name, category, et, req, source_url=source_url)
+    if is_off:
+        return False, kind
+
+    allowed_by_req: dict[str, set[str]] = {
+        "drug_product": {"Drug / Product"},
+        "therapeutic_category": {"Therapeutic Category"},
+        "saas_tool": {"Service / Tool", "Company"},
+        "company": {"Company", "Distributor", "Service / Tool"},
+        "vendor": {"Company", "Service / Tool", "Distributor"},
+        "agency": {"Company", "Service / Tool"},
+        "brand": {"Drug / Product", "Company", "Service / Tool", "Other"},
+    }
+    allowed = allowed_by_req.get(req)
+    if allowed and et and et not in allowed:
+        return False, "off_type_entity"
+    return True, None
 
 
 def has_concrete_metric(pricing_or_metrics: str) -> bool:

@@ -20,6 +20,82 @@ REPORT_COLUMNS: list[str] = [
 ]
 
 
+StandardEntityType = Literal[
+    "Drug / Product",
+    "Therapeutic Category",
+    "Company",
+    "Distributor",
+    "Market Total",
+    "Service / Tool",
+    "Other",
+]
+
+
+class StandardExtractedItem(BaseModel):
+    """
+    Strict Normal Search LLM extraction row schema:
+      - `entity_type` is a REQUIRED Literal enum (never defaults to 'Entity' or 'Company')
+      - `matches_requested_entity` is REQUIRED
+      - `source_id` is a REQUIRED integer referencing [1..K] (NEVER a raw URL string)
+      - `notes` is strictly Source Period & Caveats ONLY (no generic advice)
+    """
+
+    name: str = Field(..., min_length=1, max_length=160)
+    category: str = Field(..., min_length=1, max_length=120)
+    entity_type: StandardEntityType = Field(
+        ...,
+        description="Exact entity classification from the strict enum.",
+    )
+    matches_requested_entity: bool = Field(
+        ...,
+        description="True ONLY if this row strictly matches REQUESTED_ENTITY_TYPE (False for distributors, manufacturers, or market totals on drug queries).",
+    )
+    key_details: str = Field(
+        ...,
+        min_length=1,
+        max_length=500,
+        description="Qualitative insights strictly supported by the assigned source_id text.",
+    )
+    pricing_or_metrics: str = Field(
+        default="Not publicly listed",
+        max_length=250,
+        description="Exact numeric figure/pricing + time_period from ONE single source_id, or 'Not publicly listed'. Zero qualitative filler.",
+    )
+    time_period: str = Field(
+        default="",
+        max_length=80,
+        description="Exact time period stated in the source for the metric (e.g., 'April 2026', 'H1 2026', 'monthly'), or empty if unstated.",
+    )
+    notes: str = Field(
+        default="",
+        max_length=400,
+        description="Source Period & Caveats ONLY (exact time window, scope mismatch vs. user prompt, or source-backed caveat). STRICTLY ZERO recommendations or advice.",
+    )
+    evidence_quote: str = Field(
+        default="",
+        max_length=320,
+        description="Short verbatim snippet copied directly from the assigned source_id text.",
+    )
+    source_id: int = Field(
+        ...,
+        ge=1,
+        description="Exact integer ID [1..K] of the SINGLE source in NUMBERED SOURCES supporting this row.",
+    )
+
+
+class StandardExtractedReport(BaseModel):
+    """Strict Normal Search LLM structured report schema using `source_id` and `StandardEntityType`."""
+
+    title: str = Field(..., min_length=3, max_length=140)
+    executive_summary: str = Field(..., min_length=10, max_length=800)
+    entity_level: StandardEntityType = Field(
+        ...,
+        description="Primary entity type matching the user's request.",
+    )
+    data_limitation_notice: str | None = Field(default=None, max_length=600)
+    items: list[StandardExtractedItem] = Field(default_factory=list, min_length=0, max_length=25)
+
+
 class ExtractedResearchItem(BaseModel):
     """
     LLM-facing extraction row schema.
@@ -252,12 +328,13 @@ class FlaggedRow(BaseModel):
 
 
 class RunAudit(BaseModel):
-    """Transparent audit trail of executed search queries, pages read, and dropped/flagged rows."""
+    """Transparent audit trail of executed search queries, pages read, providers used, and dropped/flagged rows."""
 
     queries_executed: list[str] = Field(default_factory=list)
     pages_fetched_count: int = 0
     pages_fetched: list[str] = Field(default_factory=list)
     dropped_or_flagged_count: int = 0
+    providers_used: list[str] = Field(default_factory=list)
 
 
 def compute_row_confidence(
@@ -906,6 +983,7 @@ class ResearchResponse(BaseModel):
     runs_remaining: int
     entity_level: str | None = None
     data_limitation_notice: str | None = None
+    requested_count: int | None = None
     run_audit: RunAudit | None = None
 
 

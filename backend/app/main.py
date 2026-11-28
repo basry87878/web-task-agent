@@ -360,6 +360,7 @@ async def api_research(body: ResearchRequest, request: Request) -> ResearchRespo
             runs_remaining=runs_rem,
             entity_level=cached_outcome.entity_level,
             data_limitation_notice=cached_outcome.data_limitation_notice,
+            requested_count=cached_outcome.requested_count,
             run_audit=cached_outcome.run_audit,
         )
 
@@ -432,6 +433,7 @@ async def api_research(body: ResearchRequest, request: Request) -> ResearchRespo
         runs_remaining=runs_rem,
         entity_level=outcome.entity_level,
         data_limitation_notice=outcome.data_limitation_notice,
+        requested_count=outcome.requested_count,
         run_audit=outcome.run_audit,
     )
 

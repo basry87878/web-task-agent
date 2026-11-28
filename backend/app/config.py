@@ -29,8 +29,18 @@ def get_google_api_key() -> str | None:
 
 
 def get_tavily_api_key() -> str | None:
-    """Return TAVILY_API_KEY (strictly Fast Mode only)."""
+    """Return TAVILY_API_KEY (strictly Normal/Fast Mode only)."""
     return _get_env("TAVILY_API_KEY")
+
+
+def get_linkup_api_key() -> str | None:
+    """Return LINKUP_API_KEY (strictly Normal/Fast Mode only)."""
+    return _get_env("LINKUP_API_KEY")
+
+
+def get_jina_api_key() -> str | None:
+    """Return JINA_API_KEY (strictly Normal/Fast Mode only)."""
+    return _get_env("JINA_API_KEY")
 
 
 def get_groq_api_key() -> str | None:
@@ -96,6 +106,8 @@ def get_ga_api_secret() -> str | None:
 #   -> Groq qwen/qwen3.8-27b -> Groq openai/gpt-oss-120b
 PRIMARY_MODEL = _get_env("GEMINI_PRIMARY_MODEL", "gemini-4-hydrogen")
 FALLBACK_MODEL = _get_env("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+STANDARD_EXTRACTION_MODEL = _get_env("STANDARD_EXTRACTION_MODEL", "gemini-3.8-flash") or "gemini-3.8-flash"
+STANDARD_PROVIDER_TIMEOUT_SECONDS = float(_get_env("STANDARD_PROVIDER_TIMEOUT_SECONDS", "10") or "10")
 _RAW_EXTRACTION_MODEL = _get_env("EXTRACTION_MODEL")
 EXTRACTION_MODEL = _RAW_EXTRACTION_MODEL or PRIMARY_MODEL or "gemini-4-hydrogen"
 EXTRACTION_MODEL_EXPLICIT = bool(_RAW_EXTRACTION_MODEL)

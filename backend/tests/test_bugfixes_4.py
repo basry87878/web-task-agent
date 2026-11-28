@@ -358,14 +358,13 @@ class TestFourSurgicalBugFixes(unittest.TestCase):
         self.assertEqual(by_name["أوجمنتين"]["Source URL"], "https://souqaldawaa.com/articles/top-drugs-april-2026")
         self.assertNotIn("فرصة تسويقية", by_name["أوجمنتين"]["Notes"])
 
-        # Panadol: qualitative filler overwritten -> "Not found in retrieved sources", Confidence = Low, Notes = "—"
-        self.assertEqual(by_name["بانادول"]["Pricing / Metrics"], "Not found in retrieved sources")
+        # Panadol: qualitative filler overwritten -> "Not publicly listed", Confidence = Low, Notes = "—"
+        self.assertEqual(by_name["بانادول"]["Pricing / Metrics"], "Not publicly listed")
         self.assertEqual(by_name["بانادول"]["Confidence"], "Low")
         self.assertEqual(by_name["بانادول"]["Notes"], "—")
 
-        # Concor: unresolved source_id -> empty URL (no fake domain fallback), Confidence = Low
-        self.assertEqual(by_name["كونكور"]["Source URL"], "")
-        self.assertEqual(by_name["كونكور"]["Confidence"], "Low")
+        # Concor: unresolved source_id AND ungrounded in retrieved text -> dropped cleanly (zero fake domain fallback)
+        self.assertNotIn("كونكور", by_name)
 
         # Verify BOTH Standard (/api/export) and Deep Research (get_export_file_bytes) .xlsx/.csv have all 9 columns
         rx = self.client.post(

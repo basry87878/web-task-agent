@@ -101,6 +101,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
   const metricModelEl = document.getElementById("metric-model");
   const metricTimeEl = document.getElementById("metric-time");
   const dataLimitationBanner = document.getElementById("data-limitation-banner");
+  const sparseHandoffBanner = document.getElementById("sparse-handoff-banner");
   const guardrailNoteEl = document.getElementById("guardrail-note");
   const flaggedBannerEl = document.getElementById("flagged-banner");
   const runAuditDrawer = document.getElementById("run-audit-drawer");
@@ -267,7 +268,8 @@ const API_BASE = "https://web-task-agent.onrender.com";
   }
 
   function renderEntityTypeBadge(rawType) {
-    const label = String(rawType || "Entity").trim();
+    const label = String(rawType || "").trim();
+    if (!label) return '<span class="muted-dash">—</span>';
     return `<span class="entity-type-badge">${escapeHtml(label)}</span>`;
   }
 
@@ -286,16 +288,22 @@ const API_BASE = "https://web-task-agent.onrender.com";
     }
     const queries = Array.isArray(audit.queries_executed) ? audit.queries_executed : [];
     const pages = Array.isArray(audit.pages_fetched) ? audit.pages_fetched : [];
+    const providers = Array.isArray(audit.providers_used) ? audit.providers_used : [];
     const pagesCount = typeof audit.pages_fetched_count === "number" ? audit.pages_fetched_count : pages.length;
     const droppedFlagged = Number(audit.dropped_or_flagged_count || 0);
 
-    if (!queries.length && !pagesCount && !droppedFlagged) {
+    if (!queries.length && !pagesCount && !droppedFlagged && !providers.length) {
       drawerEl.classList.add("hidden");
       return;
     }
 
     drawerEl.classList.remove("hidden");
-    metaEl.textContent = `${queries.length} quer${queries.length === 1 ? "y" : "ies"} · ${pagesCount} page${pagesCount === 1 ? "" : "s"} read · ${droppedFlagged} dropped/flagged`;
+    const provTag = providers.length ? `${providers.join(" · ")} · ` : "";
+    metaEl.textContent = `${provTag}${queries.length} quer${queries.length === 1 ? "y" : "ies"} · ${pagesCount} page${pagesCount === 1 ? "" : "s"} read · ${droppedFlagged} dropped/flagged`;
+
+    const providersHtml = providers.length
+      ? `<div class="audit-providers-row"><span class="audit-col-title">Active Providers:</span> ${providers.map((p) => `<span class="provider-chip active">${escapeHtml(p)}</span>`).join(" ")}</div>`
+      : "";
 
     const queriesHtml = queries.length
       ? `<ol class="audit-list">${queries.map((q) => `<li><code>${escapeHtml(q)}</code></li>`).join("")}</ol>`
@@ -313,6 +321,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
       : '<p class="audit-empty">No full pages fetched.</p>';
 
     bodyEl.innerHTML = `
+      ${providersHtml}
       <div class="audit-grid">
         <div class="audit-col">
           <div class="audit-col-title">Queries Executed (${queries.length})</div>
@@ -354,6 +363,33 @@ const API_BASE = "https://web-task-agent.onrender.com";
         dataLimitationBanner.classList.remove("hidden");
       } else {
         dataLimitationBanner.classList.add("hidden");
+      }
+    }
+
+    if (sparseHandoffBanner) {
+      const reqCount = Number(report.requested_count || 0);
+      const verifiedHM = (report.rows || []).filter((r) => {
+        const c = String(r["Confidence"] || "").toLowerCase();
+        return c === "high" || c === "medium";
+      }).length;
+      if (reqCount > 0 && verifiedHM < reqCount) {
+        sparseHandoffBanner.innerHTML =
+          `<span>Fast Search found <strong>${verifiedHM}</strong> verified row${verifiedHM === 1 ? "" : "s"} from quick web sources (out of ${reqCount} requested). ` +
+          `Click <button type="button" class="handoff-deep-link" id="handoff-deep-btn">Deep Research</button> for full multi-source coverage.</span>`;
+        sparseHandoffBanner.classList.remove("hidden");
+        const handoffBtn = document.getElementById("handoff-deep-btn");
+        if (handoffBtn) {
+          handoffBtn.addEventListener("click", () => {
+            state.deepMode = true;
+            updateDeepModeUI();
+            if (promptInput) {
+              promptInput.scrollIntoView({ behavior: "smooth", block: "center" });
+              promptInput.focus();
+            }
+          });
+        }
+      } else {
+        sparseHandoffBanner.classList.add("hidden");
       }
     }
 
@@ -483,7 +519,7 @@ const API_BASE = "https://web-task-agent.onrender.com";
                   return `<td${cls}>${renderConfidenceBadge(val)}</td>`;
                 }
                 if (col === "Entity Type") {
-                  return `<td${cls}>${renderEntityTypeBadge(val || report.entity_level || "Entity")}</td>`;
+                  return `<td${cls}>${renderEntityTypeBadge(val)}</td>`;
                 }
                 if (col === "Evidence Quote") {
                   return `<td${cls}>${renderEvidenceQuoteCell(val)}</td>`;
