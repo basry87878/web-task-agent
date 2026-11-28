@@ -1,80 +1,44 @@
 # 📊 AI Market Research & Excel Builder
 
-A lean, zero-billing, cloud-deployable AI research web app built with **Streamlit**, **LangGraph**, **Google Gemini**, **Tavily**, and **Pydantic**.
+**Live App:** [https://jobtruth.top](https://jobtruth.top)
 
-Turn any B2B research brief into a **source-verified, spreadsheet-ready `.xlsx` report** with clickable source links—no local Ollama models, no shared-disk state, and zero malformed rows.
-
----
-
-## ✨ Key Features
-
-* **Cloud-Only Gemini Free-Tier Fallback Chain:** Routes requests through `gemini-4-hydrogen` (primary) and falls back automatically to `gemini-3.5-flash-lite` on rate limits or transient errors.
-* **Tavily Search + Extract:** Uses Tavily Search for live web discovery and Tavily Extract for full-page pricing tables, specs, and vendor details.
-* **Strict Pydantic Structured Outputs:** Every run validates rows through `ResearchReport` / `ResearchItem` schemas and verifies every `source_url` against URLs actually returned by Tavily in that run.
-* **In-Memory `.xlsx` Exports:** Generates formatted Excel spreadsheets (`Research` + `Summary` tabs, styled headers, clickable hyperlinks) in memory via `io.BytesIO`—multi-user safe with zero disk writes.
-* **Polished Demo UI & Guardrails:**
-  * 3 clickable business presets (**B2B Lead List**, **Competitor Pricing Matrix**, **Vendor Shortlist**) cached for 1 hour to protect free quotas.
-  * Custom research brief input capped at **3 custom runs per session**.
-  * Inline interactive preview table (`st.dataframe` with clickable source links) shown directly above the `.xlsx` download button.
+JobTruth (`web-task-agent`) is an AI-powered research and structured extraction platform that turns natural-language research prompts into verified, download-ready **Excel (`.xlsx`)** and **CSV (`.csv`)** datasets.
 
 ---
 
-## 🛠️ Local Setup
+## Key Features
 
-1. Clone the repo and create a virtual environment:
-   ```bash
-   python -m venv .venv
-   # Windows:
-   .venv\Scripts\activate
-   # macOS/Linux:
-   source .venv/bin/activate
-   ```
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Copy `.env.example` to `.env` and add your keys:
-   ```env
-   GEMINI_API_KEY=your_gemini_api_key_here
-   TAVILY_API_KEY=your_tavily_api_key_here
-   ```
-4. Launch the app:
-   ```bash
-   streamlit run app.py
-   ```
+- **Dual Research Modes**
+  - **Standard Mode:** Fast, single-pass structured research for quick lookups and market scans.
+  - **Deep Research Mode:** Multi-step (`plan → search → read → verify`) pipeline with full-page content extraction and multi-provider search support.
+- **Strict Grounding & Data Quality**
+  - **Pydantic Schema Validation:** Enforces clean, typed rows ready for BI tools and spreadsheets.
+  - **Evidence & Confidence Scoring:** Flags rows by confidence (`High`, `Medium`, `Low`), attaches source URLs and evidence snippets, and avoids padding missing metrics from model memory.
+  - **Domain-Fallback Handling:** Retries targeted queries when only root-domain URLs are matched.
+  - **Entity Consistency:** Keeps rows at a consistent entity level (e.g., brands vs. categories) and includes an `Entity Type` column.
+  - **Run Audit Trail:** Displays executed queries, pages fetched, and flagged rows directly in the UI.
+- **Multilingual Normalization:** Supports Arabic and German character normalization alongside bilingual query expansion for regional market research.
+- **Prompt Coach:** Built-in assistant to help refine vague or paywalled queries into publishable research angles.
+- **Multi-Provider Failover:** Routes across Gemini, Groq, and OpenRouter (with multi-provider search/scraping integrations such as Tavily, Serper, Exa, and Apify).
+- **Security & Guardrails:** Input validation and prompt-injection guardrails protecting API endpoints.
+- **One-Click Exports:** Download validated `.xlsx` and `.csv` reports directly from the browser.
 
 ---
 
-## 🚀 Free Deployment on Render (`https://jobtruth.top/`)
+## Architecture
 
-This repository includes a ready-to-use [`render.yaml`](render.yaml) blueprint for Render's **Free** Python Web Service tier:
-
-1. Push this repo to GitHub (make sure `.env` is **not** committed—it is listed in `.gitignore`).
-2. In the [Render Dashboard](https://dashboard.render.com/), click **New + → Blueprint** (or **Web Service**) and connect your GitHub repository.
-3. Under **Environment Variables**, add:
-   * `GEMINI_API_KEY`
-   * `TAVILY_API_KEY`
-4. Deploy! Render runs:
-   ```bash
-   streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
-   ```
-5. **Connect Custom Domain (`jobtruth.top`):**
-   * In your Render service → **Settings → Custom Domains**, add `jobtruth.top` (and `www.jobtruth.top` if desired).
-   * Add the `A` / `ALIAS` and `CNAME` records Render provides at your DNS provider. Render provisions a free TLS certificate automatically.
-
----
-
-## 📂 Project Structure
-
-```text
 web-task-agent/
-├── app.py                  # Streamlit UI, 3 business presets, session rate limit, inline preview & download
-├── agent.py                # Cloud-only Gemini fallback + Tavily Search/Extract + 2-stage LangGraph pipeline
-├── schemas.py              # Strict Pydantic v2 schemas, URL verification, and in-memory .xlsx exporter
-├── config.py               # Centralized env/secrets loading and guardrail settings
-├── render.yaml             # Render free-tier Python web service blueprint
-├── .streamlit/config.toml  # Headless server & clean UI theme config
-├── requirements.txt        # Lean cloud-only Python dependencies
-├── .env.example            # Template for GEMINI_API_KEY and TAVILY_API_KEY
-└── .gitignore              # Excludes .env, .venv, *.xlsx, and local artifacts
-```
+├── backend/                  # Active FastAPI backend (deployed on Render)
+├── docs/                     # Active static frontend (GitHub Pages -> jobtruth.top)
+├── agent.py                  # Core research agent logic
+├── schemas.py                # Pydantic data validation schemas
+├── config.py                 # App settings, model routing, and constants
+├── render.yaml               # Render deployment configuration
+├── .env.example              # Environment variable template
+├── list_models.py            # Utility script to inspect available LLM models
+├── CNAME                     # Custom domain configuration
+├── app.py                    # Legacy Streamlit interface
+├── .streamlit/               # Legacy Streamlit configuration
+├── run_app.bat               # Windows quick-launch script (Streamlit)
+├── how_to_run_instructions.txt # Local run notes
+└── LICENSE                   # MIT License
